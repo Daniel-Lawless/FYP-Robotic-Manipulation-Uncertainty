@@ -8,10 +8,14 @@ import numpy as np
 ROBOT = frozenset({"fingers", "palm", "arm"})
 GRASP_PHASES = ("open", "pregrasp", "descend", "close", "lift", "hold")
 TRANSPORT_PHASES = ("carry", "lower")
+# Recovery movements (primitives.withdraw); their timeout is a diagnostic only, since
+# they run after a failure that already decides the outcome.
+RECOVERY_PHASES = ("withdraw",)
 STAGES = ("grasp", "transport", "release", "placement", "scene")
 FLAGS = {
     "grasp_miss": "grasp",
     "grasp_timeout": "grasp",
+    "recovery_timeout": "",
     "dropped": "transport",
     "transport_timeout": "transport",
     "release_failure": "release",
@@ -412,8 +416,10 @@ class OutcomeEvidence:
     grasp: Any  # primitives.GraspResult
     grasp_success: bool
     phases: tuple[tuple[str, bool], ...]  # (name, reached), in order
-    abort: str  # pick_and_place's reason for skipping the remaining movements, or ""
-    gripper_empty: bool  # the fingers closed on nothing after the grasp
+    # pick_and_place's reason for skipping the remaining movements, or "": the first
+    # failure (e.g. "timeout in descend"), kept whatever any recovery did afterwards.
+    abort: str
+    gripper_empty: bool  # the fingers closed on nothing after the grasp (False: no close)
     dropped: bool
     drop_phase: str  # phase in which the block first left the grip, or ""
     released: bool
@@ -461,8 +467,11 @@ def outcome(evidence: OutcomeEvidence, thresholds: OutcomeThresholds | None = No
     timeout, no drop, the target released and the retract completed, the target validly
     placed (pick_and_place's checks), no block off the table, no non-target block whose
     maximum planar displacement exceeds disturbance_threshold, and no toppled block.
-    Contact and diagnostic flags are recorded but do not decide y. The tilt and face
-    thresholds act through object_outcome, which computed evidence.objects.
+    Contact and diagnostic flags are recorded but do not decide y. recovery_timeout
+    (a recovery phase such as withdraw that timed out) is a diagnostic too: the grasp
+    timeout that started the recovery already decides the outcome and keeps the
+    earliest failure stage. The tilt and face thresholds act through object_outcome,
+    which computed evidence.objects, so a recovery's physical consequences count.
 
     Raises ValueError if any object has no starting resting face: the attempt had
     invalid initial evidence and gets no label.
@@ -488,6 +497,9 @@ def outcome(evidence: OutcomeEvidence, thresholds: OutcomeThresholds | None = No
             flag("grasp_timeout", phase)
     if evidence.dropped:
         flag("dropped", evidence.drop_phase)
+    for phase in RECOVERY_PHASES:
+        if phase in reached and not reached[phase]:
+            flag("recovery_timeout", phase)
     for phase in TRANSPORT_PHASES:
         if phase in reached and not reached[phase]:
             flag("transport_timeout", phase)

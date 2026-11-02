@@ -31,9 +31,13 @@ def report(seed: int, result: GraspResult) -> None:
         )
     print(f"  cube start z {result.object_start[2]:.4f} m, final z {result.object_final[2]:.4f} m")
     print(f"  lift height {result.lift_height:.4f} m, finger gap {1000 * result.finger_gap:.1f} mm")
+    # yaw_error is None when the grasp stopped before the close (see GraspResult).
+    at_close = (
+        "n/a (no close)" if result.yaw_error is None else f"{np.degrees(result.yaw_error):+.2f} deg"
+    )
     print(
         f"  wrist turned {np.degrees(result.wrist_rotation):+.1f} deg, "
-        f"finger-to-face yaw error at close {np.degrees(result.yaw_error):+.2f} deg"
+        f"finger-to-face yaw error at close {at_close}"
     )
     print(f"  final end effector {np.round(result.eef_final, 4)} m")
     print(
@@ -62,12 +66,14 @@ def main() -> None:
     timeouts = sum(not p.reached for r in runs for p in r.phases)
     gaps = 1000 * np.array([r.finger_gap for r in runs])
     steps = [r.control_steps for r in runs]
-    yaw_errors = np.degrees(np.abs([r.yaw_error for r in runs]))
+    # Over the grasps that closed; nan if none did.
+    yaw_errors = np.degrees(np.abs([r.yaw_error for r in runs if r.yaw_error is not None]))
     walls = [r.wall_time for r in runs]
     print(f"\nVerified grasps: {successes}/{len(runs)}; phase timeouts: {timeouts}")
     print(
         f"Finger gap (mm): min {gaps.min():.1f}, median {np.median(gaps):.1f}, "
-        f"max {gaps.max():.1f}; |yaw error| at close: max {yaw_errors.max():.2f} deg"
+        f"max {gaps.max():.1f}; |yaw error| at close: max "
+        f"{yaw_errors.max() if len(yaw_errors) else np.nan:.2f} deg"
     )
     print(
         f"Control steps: {min(steps)}-{max(steps)}; wall time per grasp: "

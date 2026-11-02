@@ -281,7 +281,14 @@ def test_grasp_axis_contrast_is_recorded(env) -> None:
         scene, a = trials.beside_scene(env, seed, axis_candidate=seed % 2)
         for index in (seed % 2, 1 - seed % 2):
             result, action = trials.attempt(env, scene, trials.candidate(index))
-            assert result.grasp.commanded_face_axis == result.grasp.face_axis
+            g = result.grasp
+            # The achieved face axis is measured as the grip closes, so it exists only if
+            # the close ran: candidate A's descent times out on the distractor's top and
+            # the grasp stops before the close (abort/termination handling).
+            if g.close_executed:
+                assert g.commanded_face_axis == g.face_axis
+            else:
+                assert g.face_axis is None and result.evidence.abort == "timeout in descend"
             check_consistent(result)
             for c in result.endpoint_contacts:
                 assert c.peak_force > 0 and c.steps > 0

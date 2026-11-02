@@ -30,7 +30,8 @@ def trial(env, scene_seed: int, grasp_height: float | None) -> dict:
         success=result.success,
         timeouts=";".join(p.name for p in result.phases if not p.reached),
         wrist_deg=np.degrees(result.wrist_rotation),
-        yaw_err_close_deg=np.degrees(result.yaw_error),
+        # Empty when the grasp stopped before the close (yaw_error None).
+        yaw_err_close_deg="" if result.yaw_error is None else np.degrees(result.yaw_error),
         gap_mm=1000 * result.finger_gap,
         lift_cm=100 * result.lift_height,
         steps=result.control_steps,

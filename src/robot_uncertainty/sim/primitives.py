@@ -22,6 +22,13 @@ TOP_DOWN = np.diag([1.0, -1.0, -1.0])
 # centre, would have its top face under the palm.
 PALM_DEPTH = 0.031
 
+# Limits of the withdraw movement after a pregrasp or descend timeout, inherited from
+# the grasp's own movements (descend's speed, pregrasp's tolerance and step limit).
+# Candidate values, not validated safety limits; see withdraw.
+WITHDRAW_SPEED = 0.02  # m per control step
+WITHDRAW_TOL = 0.01  # m
+WITHDRAW_STEPS = 100
+
 
 def wrap_angle(angle: float, period: float = 2 * np.pi) -> float:
     """Wrap an angle into [-period/2, period/2)."""
@@ -84,23 +91,35 @@ class PhaseResult:
 
 @dataclass
 class GraspResult:
-    """Outcome of one top-grasp attempt, measured from the true simulator state."""
+    """Outcome of one top-grasp attempt, measured from the true simulator state.
+
+    phases lists only the phases that ran. A pregrasp or descend timeout ends the grasp
+    before the close command: the remaining grasp phases are skipped, a withdraw phase
+    follows (see withdraw), close_executed is False, success is False and the alignment
+    measurements taken at and after the close (face_axis, yaw_error, final_yaw_error)
+    are None. A lift timeout skips the hold. close_executed means the close phase ran,
+    not that the fingers closed on or secured anything. object_final, eef_final and
+    finger_gap are read at the end of the last phase that ran.
+    """
 
     success: bool
     phases: list[PhaseResult] = field(default_factory=list)
     object_start: np.ndarray | None = None
     object_final: np.ndarray | None = None
     eef_final: np.ndarray | None = None
-    finger_gap: float = 0.0  # metres between the fingers after lifting
+    finger_gap: float = 0.0  # metres between the fingers at the end of the grasp
     # Grasp selection (yaws in radians, as headings in the world xy-plane).
     true_yaw: float = 0.0  # object's true face yaw at the start
     observed_yaw: float = 0.0  # face yaw the grasp was planned from
     start_yaw: float = 0.0  # gripper yaw at the start
     target_yaw: float = 0.0  # selected gripper yaw
-    face_axis: int = -1  # object body axis (0, 1, 2) the fingers closed along
+    # Object body axis (0, 1, 2) along the fingers as the grip closes; None if the close
+    # never ran.
+    face_axis: int | None = -1
     wrist_rotation: float = 0.0  # target_yaw - start_yaw
-    yaw_error: float = 0.0  # fingers vs true object faces as the grip closes
-    final_yaw_error: float = 0.0  # the same after the hold
+    yaw_error: float | None = 0.0  # fingers vs true object faces as the grip closes, or None
+    # The same at the end of the grasp (after the hold, or the timed-out lift), or None.
+    final_yaw_error: float | None = 0.0
     control_steps: int = 0
     sim_time: float = 0.0  # simulated seconds
     wall_time: float = 0.0  # seconds
@@ -109,6 +128,10 @@ class GraspResult:
     # before the grasp (the legacy selection when no heading was given), at the start.
     # Privileged evaluation information: not for policy or outcome-model inputs.
     commanded_face_axis: int = -1
+    close_executed: bool = True  # the close phase ran (see the class docstring)
+    # The last gripper command sent to env.step by the grasp (GRIPPER_OPEN or
+    # GRIPPER_CLOSED), or None if it sent none.
+    gripper_command: float | None = None
 
     @property
     def lift_height(self) -> float:
@@ -133,6 +156,7 @@ class OSCArm:
             self.model.joint(name).qposadr[0] for name in robot.gripper["right"].joints
         ]
         self.steps = 0
+        self.gripper_command: float | None = None  # the last one sent to env.step
 
     def eef_pos(self) -> np.ndarray:
         return self.data.site_xpos[self.site_id].copy()
@@ -163,7 +187,9 @@ class OSCArm:
         action = np.concatenate(
             [to_base @ pos_delta / self.pos_scale, to_base @ rot_delta / self.rot_scale, [gripper]]
         )
-        self.env.step(np.clip(action, -1.0, 1.0))
+        command = np.clip(action, -1.0, 1.0)
+        self.env.step(command)
+        self.gripper_command = float(command[-1])
         self.steps += 1
 
     def move_to(
@@ -200,6 +226,32 @@ class OSCArm:
         )
 
 
+def withdraw_target(entry: np.ndarray, pregrasp_z: float) -> np.ndarray:
+    """The withdraw target: the grip site's x and y at recovery entry, and the higher of
+    its height then and the pregrasp target height (never below the entry height)."""
+    return np.array([entry[0], entry[1], max(float(entry[2]), float(pregrasp_z))])
+
+
+def withdraw(arm: OSCArm, pregrasp_z: float) -> PhaseResult:
+    """Recovery after a pregrasp or descend timeout, before any close command: servo the
+    grip site straight towards withdraw_target, keeping the orientation measured at
+    entry, with the gripper commanded open. One bounded attempt (WITHDRAW_* limits), no
+    retry. reached means the pose criterion was met (immediately, in zero steps, if the
+    entry pose already meets it); it does not establish clearance from obstacles, that
+    the gripper is empty or that the robot is ready for another action.
+    """
+    entry_pos, entry_rot = arm.eef_pos(), arm.eef_rot()
+    return arm.move_to(
+        "withdraw",
+        withdraw_target(entry_pos, pregrasp_z),
+        entry_rot,
+        gripper=GRIPPER_OPEN,
+        pos_tol=WITHDRAW_TOL,
+        max_speed=WITHDRAW_SPEED,
+        max_steps=WITHDRAW_STEPS,
+    )
+
+
 def settle(env: MujocoEnv, steps: int = 5) -> None:
     """Hold the robot still with the gripper open while objects come to rest.
 
@@ -224,14 +276,17 @@ def top_grasp(
     """Grasp an object from above at its observed pose and lift it.
 
     Phases: open the gripper; move above the object while turning the fingers onto a
-    pair of opposing faces; descend to the grasp point; close; lift; hold. object_pos
+    pair of opposing faces; descend to the grasp point; close; lift; hold. A movement
+    timeout ends the normal sequence: after a pregrasp or descend timeout nothing is
+    closed and the hand withdraws instead (see withdraw and GraspResult); after a lift
+    timeout the hold is skipped. object_pos
     and object_yaw (a face-normal heading, see box_yaw) are what the robot believes (for
     now the true values); symmetry is the object's rotational symmetry about vertical
     (pi/2 for a square cross-section). The grasp point is grasp_height above object_pos:
     zero, the centre, for short objects; see top_grasp_height for tall ones. Success is
-    judged from the true pose of object_body: after the hold, the object has risen at
-    least min_lift, is still between the fingers, and the fingers have not closed on
-    nothing.
+    judged from the true pose of object_body: at the end of the grasp (after the hold),
+    the object has risen at least min_lift, is still between the fingers, and the
+    fingers have not closed on nothing; it is False whenever the close never ran.
 
     closing_heading, if given, is a finger-closing heading decided beforehand (an
     actions.GraspAction); the wrist then follows actions.execution_heading on
@@ -263,25 +318,31 @@ def top_grasp(
     phases = [
         arm.hold("open", GRIPPER_OPEN, steps=10),
         arm.move_to("pregrasp", above, grasp_rot, pos_tol=0.01, max_steps=100),
-        arm.move_to("descend", grasp_pos, grasp_rot, max_speed=0.02, max_steps=80),
     ]
-    # Alignment actually achieved, against the object's true pose, as the grip closes.
-    yaw_error = wrap_angle(heading(arm.eef_rot()) - box_yaw(true_object_rot()), symmetry)
-    finger_axis = arm.eef_rot()[:, 0]
-    face_axis = int(np.argmax(np.abs(true_object_rot().T @ finger_axis)))
-    lifted = grasp_pos + [0.0, 0.0, lift_height]
-    phases += [
-        arm.hold("close", GRIPPER_CLOSED, steps=15),
-        arm.move_to("lift", lifted, grasp_rot, gripper=GRIPPER_CLOSED, pos_tol=0.01),
-        arm.hold("hold", GRIPPER_CLOSED, steps=10),
-    ]
-    final_yaw_error = wrap_angle(heading(arm.eef_rot()) - box_yaw(true_object_rot()), symmetry)
+    if phases[-1].reached:
+        phases.append(arm.move_to("descend", grasp_pos, grasp_rot, max_speed=0.02, max_steps=80))
+    close_executed = phases[-1].reached
+    yaw_error = face_axis = final_yaw_error = None
+    if close_executed:
+        # Alignment actually achieved, against the object's true pose, as the grip closes.
+        yaw_error = wrap_angle(heading(arm.eef_rot()) - box_yaw(true_object_rot()), symmetry)
+        finger_axis = arm.eef_rot()[:, 0]
+        face_axis = int(np.argmax(np.abs(true_object_rot().T @ finger_axis)))
+        lifted = grasp_pos + [0.0, 0.0, lift_height]
+        phases.append(arm.hold("close", GRIPPER_CLOSED, steps=15))
+        phases.append(arm.move_to("lift", lifted, grasp_rot, gripper=GRIPPER_CLOSED, pos_tol=0.01))
+        if phases[-1].reached:
+            phases.append(arm.hold("hold", GRIPPER_CLOSED, steps=10))
+        final_yaw_error = wrap_angle(heading(arm.eef_rot()) - box_yaw(true_object_rot()), symmetry)
+    else:
+        # Failure before the close command: whatever the fingers touch is unknown here.
+        phases.append(withdraw(arm, above[2]))
 
     object_final = arm.data.xpos[body_id].copy()
     eef_final = arm.eef_pos()
     finger_gap = arm.finger_gap()
     # "Still between the fingers": the true grasp point stays within 2 cm of the grip site.
-    success = (
+    success = close_executed and (
         object_final[2] - object_start[2] >= min_lift
         and np.linalg.norm(object_final + [0.0, 0.0, grasp_height] - eef_final) < 0.02
         and finger_gap > 0.005
@@ -306,4 +367,6 @@ def top_grasp(
         wall_time=time.perf_counter() - start_wall,
         grasp_height=float(grasp_height),
         commanded_face_axis=commanded_face_axis,
+        close_executed=close_executed,
+        gripper_command=arm.gripper_command,
     )

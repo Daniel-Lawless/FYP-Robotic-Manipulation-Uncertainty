@@ -3,7 +3,9 @@ import pytest
 
 pytest.importorskip("robosuite")
 from robot_uncertainty.sim.lift import make_lift_env, observe_cube  # noqa: E402
+from robot_uncertainty.sim.outcome import GRASP_PHASES  # noqa: E402
 from robot_uncertainty.sim.primitives import (  # noqa: E402
+    GRIPPER_CLOSED,
     aligned_grasp_yaw,
     box_yaw,
     heading,
@@ -81,8 +83,10 @@ def test_top_grasp_is_verified_on_seed_0() -> None:
     env.reset()
     result = grasp_episode(env)
     assert all(p.reached for p in result.phases)
+    assert [p.name for p in result.phases] == list(GRASP_PHASES)
     assert result.success
     assert result.lift_height > 0.08
+    assert result.close_executed and result.gripper_command == GRIPPER_CLOSED
 
 
 def test_yaw_switch_at_45_degrees_changes_face_pair_but_not_outcome() -> None:
@@ -119,6 +123,7 @@ def test_missed_grasp_is_not_verified() -> None:
     env.reset()
     result = grasp_episode(env, offset=(0.0, 0.08, 0.0))
     assert all(p.reached for p in result.phases)
+    assert result.close_executed  # the close ran; it closed on nothing
     assert not result.success
     assert abs(result.lift_height) < 0.01
 

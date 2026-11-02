@@ -37,7 +37,7 @@ def grasp(seed: int, controller: str) -> dict:
         cube_yaw_deg=np.degrees(result.true_yaw),
         target_yaw_deg=np.degrees(result.target_yaw),
         wrist_deg=np.degrees(result.wrist_rotation),
-        face_axis=result.face_axis,
+        face_axis="" if result.face_axis is None else result.face_axis,  # None: no close
         success=result.success,
         gap_mm=1000 * result.finger_gap,
         lift_cm=100 * result.lift_height,

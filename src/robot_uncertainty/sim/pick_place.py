@@ -90,6 +90,13 @@ class PickPlaceResult:
     every physics substep too (M1.3a.1): historical contact events and maxima over the
     substep poses. endpoint_contacts, endpoint_objects and endpoint_label keep the
     control-step assessment of M1.3a for comparison.
+
+    holding, scene_problems and readiness_problems are evaluation-only diagnostics from
+    the true state at the end of the settle phase (see assess_holding, scene_problems and
+    readiness_problems); nothing in the attempt's execution reads them. An empty
+    scene_problems and readiness_problems is not a canonical decision state: the robot
+    is not at home and its controller is not reset. settle_gripper is the gripper
+    command the settle phase held: the last one sent before it.
     """
 
     success: bool
@@ -111,6 +118,10 @@ class PickPlaceResult:
     endpoint_contacts: tuple[ContactEvent, ...] = ()  # every endpoint event, all pairs
     endpoint_objects: tuple[ObjectOutcome, ...] = ()  # maxima over control steps only
     endpoint_label: OutcomeLabel | None = None  # from endpoint_contacts and _objects
+    holding: str = ""  # "empty", "held" or "uncertain" after settling (evaluation only)
+    scene_problems: tuple[str, ...] = ()  # object-state admissibility problems
+    readiness_problems: tuple[str, ...] = ()  # recovery, clearance and contact problems
+    settle_gripper: float | None = None  # GRIPPER_OPEN or GRIPPER_CLOSED
 
     @property
     def grasp_success(self) -> bool:
@@ -390,6 +401,68 @@ def historical_events(
     return tuple(out)
 
 
+def assess_holding(contacts: dict[str, tuple[str, ...]], target: str, near_grip: bool) -> str:
+    """What the robot holds, from each block's contact roles at one endpoint.
+
+    "empty": no block touches the robot. "held": the target touches the fingers, its
+    grasp point is within HELD_RADIUS of the grip site (near_grip, the criterion of
+    top_grasp's success check and the drop check), it touches nothing but the robot (no
+    table, floor or other block holding it up) and no other block touches the robot.
+    "uncertain": any other contact between the robot and a block (a pinch while resting
+    on the table, the palm on a distractor, a brushing finger). An operational
+    simulator diagnostic, not proof of a secure grasp.
+    """
+    touching = [n for n, roles in contacts.items() if ROBOT & set(roles)]
+    if not touching:
+        return "empty"
+    roles = set(contacts[target])
+    if touching == [target] and "fingers" in roles and roles <= ROBOT and near_grip:
+        return "held"
+    return "uncertain"
+
+
+def scene_problems(
+    problems: list[str] | tuple[str, ...], objects: tuple[ObjectOutcome, ...]
+) -> tuple[str, ...]:
+    """Why the final scene could not be the start of another action, from the true
+    state: the initial-state problems (problems, TabletopEnv.check_initial_state():
+    speed, uprightness, interpenetration), then any block off the table
+    (outcome.is_off_table) or without a resting face (outcome.resting_face: at rest,
+    touching the table and flat on a face). A resting face does not imply the block is
+    over the table, so both are checked."""
+    out = list(problems)
+    for o in objects:
+        if o.off_table:
+            out.append(f"{o.name} is off the table")
+        if o.resting_face_final is None:
+            out.append(f"{o.name} has no resting face")
+    return tuple(out)
+
+
+# Phases whose timeout leaves the hand short of its clearance target.
+CLEARANCE_PHASES = ("withdraw", "retract")
+
+
+def readiness_problems(
+    phases: list[PhaseResult],
+    holding: str,
+    contacts: dict[str, tuple[str, ...]],
+    pairs: frozenset[tuple[str, str]],
+) -> tuple[str, ...]:
+    """Unresolved recovery, clearance and contact problems at the end of an attempt: a
+    withdraw or retract that timed out, any robot-block contact (holding not "empty"),
+    and robot contact with the table, floor or mount in the endpoint pairs. Contacts
+    between robot parts (the fingers on each other) are structural, not problems."""
+    out = [f"{p.name} timed out" for p in phases if p.name in CLEARANCE_PHASES and not p.reached]
+    if holding != "empty":
+        touching = sorted(n for n, roles in contacts.items() if ROBOT & set(roles))
+        out.append(f"holding {holding}: the robot touches {', '.join(touching)}")
+    for pair in sorted(pairs):
+        if ROBOT & set(pair) and ENVIRONMENT & set(pair):
+            out.append(f"{'-'.join(pair)} contact")
+    return tuple(out)
+
+
 def block_contacts(env: TabletopEnv, name: str) -> tuple[str, ...]:
     """Roles (see geom_role) of everything touching a block now, sorted."""
     model, data = env.sim.model._model, env.sim.data._data
@@ -494,8 +567,11 @@ def pick_and_place(
     the grip after the grasp, so the grip site is aimed to put the block's centre (not
     the grip site) over the goal centre, or over place_at (world x, y) if given. A
     timeout, or a gripper closed on nothing after the grasp, skips the remaining
-    movements; the robot then holds still for the settle phase. The outcome is judged
-    from the true state after settling; see PickPlaceResult.
+    movements (a pregrasp or descend timeout ends the grasp itself early and withdraws;
+    see primitives.top_grasp); the robot then holds its pose for the settle phase with
+    the last gripper command sent, never a new one. The first such cause stays in
+    evidence.abort. The outcome is judged from the true state after settling; see
+    PickPlaceResult.
 
     action, if given, fixes the face pair to grip (its closing heading, chosen at
     decision time; see actions.execution_heading); otherwise the grasp takes the face
@@ -526,7 +602,8 @@ def pick_and_place(
         arm = OSCArm(env)
         obs = env.observe()
         held = obs.object(name)
-        gripper_empty = bool(obs.gripper_width < held.size[:2].min() / 2)
+        # Only a grasp that closed can have closed on nothing.
+        gripper_empty = grasp.close_executed and bool(obs.gripper_width < held.size[:2].min() / 2)
         abort = ""
         if not all(p.reached for p in phases):
             abort = "timeout in " + next(p.name for p in phases if not p.reached)
@@ -592,7 +669,11 @@ def pick_and_place(
             )
             if not phases[-1].reached:
                 abort = "timeout in retract"
-        gripper = GRIPPER_OPEN if released else GRIPPER_CLOSED
+        # The last gripper command sent (a zero-step movement sends none); never inferred
+        # from released or from the phase names.
+        gripper = grasp.gripper_command if arm.gripper_command is None else arm.gripper_command
+        if gripper is None:  # nothing was sent at all: the gripper starts open
+            gripper = GRIPPER_OPEN
         phases.append(arm.hold("settle", gripper, params.settle_steps))
 
     placement = assess_placement(env, name, tolerances)
@@ -670,6 +751,11 @@ def pick_and_place(
         )
 
     endpoint_objects = tuple(assess(n, dense=False) for n in env.blocks)
+    # Evaluation-only diagnostics of the final endpoint (after the settle phase).
+    final_contacts = {n: final[n].contacts for n in env.blocks}
+    grasp_point = final[name].position + [0.0, 0.0, grasp.grasp_height]
+    near_grip = bool(np.linalg.norm(grasp_point - monitor.eef_positions[-1]) < HELD_RADIUS)
+    holding = assess_holding(final_contacts, name, near_grip)
     objects = tuple(assess(n, dense=True) for n in env.blocks)
     endpoint_evidence = OutcomeEvidence(
         target=name,
@@ -707,4 +793,8 @@ def pick_and_place(
         endpoint_contacts=endpoint_contacts,
         endpoint_objects=endpoint_objects,
         endpoint_label=outcome(endpoint_evidence, thresholds),
+        holding=holding,
+        scene_problems=scene_problems(env.check_initial_state(), objects),
+        readiness_problems=readiness_problems(phases, holding, final_contacts, monitor.pairs[-1]),
+        settle_gripper=float(gripper),
     )

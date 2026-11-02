@@ -41,9 +41,19 @@ def trial(seed: int, delta: float, eps: float) -> tuple[GraspResult, str, float]
     state = fingerprint(env)
     cube_pos = env.sim.data.body_xpos[env.cube_body_id].copy()
     result = top_grasp(env, cube_pos, cube_yaw + eps, env.cube.root_body)
-    face_width = 2 * env.cube.size[result.face_axis]
+    # No face was gripped if the grasp stopped before the close (face_axis None).
+    face_width = None if result.face_axis is None else 2 * env.cube.size[result.face_axis]
     env.close()
     return result, state, face_width
+
+
+def mean_abs(rows: list[dict], key: str) -> str:
+    """Mean |value| of a yaw-error column over the rows that have it, with the count used,
+    e.g. "0.123 (2/3)"; "n/a (0/3)" if none has it. An empty cell means the grasp stopped
+    before the close, so the error was never measured: it is left out, not taken as 0."""
+    values = [abs(row[key]) for row in rows if row[key] != ""]
+    mean = f"{np.mean(values):.3f}" if values else "n/a"
+    return f"{mean} ({len(values)}/{len(rows)})"
 
 
 def main() -> None:
@@ -76,11 +86,13 @@ def main() -> None:
                         true_rel_deg=np.degrees(r.true_yaw - r.start_yaw),
                         observed_rel_deg=np.degrees(r.observed_yaw - r.start_yaw),
                         wrist_deg=np.degrees(r.wrist_rotation),
-                        face_axis=r.face_axis,
-                        face_width_mm=1000 * width,
+                        face_axis="" if r.face_axis is None else r.face_axis,
+                        face_width_mm="" if width is None else 1000 * width,
                         success=r.success,
-                        yaw_err_close_deg=np.degrees(r.yaw_error),
-                        yaw_err_final_deg=np.degrees(r.final_yaw_error),
+                        yaw_err_close_deg="" if r.yaw_error is None else np.degrees(r.yaw_error),
+                        yaw_err_final_deg=""
+                        if r.final_yaw_error is None
+                        else np.degrees(r.final_yaw_error),
                         gap_mm=1000 * r.finger_gap,
                         lift_cm=100 * r.lift_height,
                         steps=r.control_steps,
@@ -100,10 +112,11 @@ def main() -> None:
     print(f"Repeat of (seed 0, delta 45, eps 0) bit-identical: {repeat_ok}\n")
 
     header = (
-        f"{'delta':>5} {'eps':>6} {'wrist':>7} {'face':>4} {'ok':>5} {'|err| close':>11} "
-        f"{'|err| final':>11} {'gap mm':>7} {'lift cm':>7} {'steps':>5} {'wall s':>6}"
+        f"{'delta':>5} {'eps':>6} {'wrist':>7} {'face':>4} {'ok':>5} {'|err| close':>15} "
+        f"{'|err| final':>15} {'gap mm':>7} {'lift cm':>7} {'steps':>5} {'wall s':>6}"
     )
     print(f"Means over seeds 0-{args.seeds - 1}; angles in degrees, wrist = turn commanded")
+    print("|err|: mean over the trials that measured it (measured/total; n/a if none did)")
     print(header)
     groups = defaultdict(list)
     for row in rows:
@@ -113,12 +126,12 @@ def main() -> None:
         def mean(key, group=g):
             return np.mean([row[key] for row in group])
 
-        faces = "/".join(str(f) for f in sorted({row["face_axis"] for row in g}))
+        faces = "/".join(sorted({str(row["face_axis"]) for row in g}))
         print(
             f"{delta_deg:5.0f} {eps_deg:+6.2f} {mean('wrist_deg'):+7.2f} {faces:>4} "
             f"{sum(row['success'] for row in g)}/{len(g):<3} "
-            f"{np.mean([abs(row['yaw_err_close_deg']) for row in g]):11.3f} "
-            f"{np.mean([abs(row['yaw_err_final_deg']) for row in g]):11.3f} "
+            f"{mean_abs(g, 'yaw_err_close_deg'):>15} "
+            f"{mean_abs(g, 'yaw_err_final_deg'):>15} "
             f"{mean('gap_mm'):7.1f} {mean('lift_cm'):7.2f} {mean('steps'):5.1f} "
             f"{mean('wall_s'):6.3f}"
         )

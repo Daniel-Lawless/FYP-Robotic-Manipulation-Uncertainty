@@ -426,6 +426,18 @@ def test_stage_failures(kw, stage, flag) -> None:
     assert label.y == 0 and label.failure_stage == stage and flag in label.flags
 
 
+def test_recovery_timeout_is_a_diagnostic_that_keeps_the_grasp_failure() -> None:
+    timed_out = tuple((p, p != "descend") for p in ("open", "pregrasp", "descend"))
+    kw = dict(grasp_success=False, abort="timeout in descend")
+    reached = outcome(evidence(phases=timed_out + (("withdraw", True), ("settle", True)), **kw))
+    late = outcome(evidence(phases=timed_out + (("withdraw", False), ("settle", True)), **kw))
+    assert FLAGS["recovery_timeout"] == ""  # decides nothing by itself
+    assert (reached.y, reached.failure_stage) == (late.y, late.failure_stage) == (0, "grasp")
+    assert late.flags["grasp_timeout"] == ("descend",)
+    assert late.flags["recovery_timeout"] == ("withdraw",)
+    assert {k: v for k, v in late.flags.items() if k != "recovery_timeout"} == reached.flags
+
+
 def test_drop_phase_is_recorded() -> None:
     assert outcome(evidence(dropped=True, drop_phase="lower")).flags["dropped"] == ("lower",)
 
