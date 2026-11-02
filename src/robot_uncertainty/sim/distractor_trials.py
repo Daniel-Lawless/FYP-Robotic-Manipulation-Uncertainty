@@ -12,7 +12,7 @@ from robot_uncertainty.sim.layouts import (
     hand_clearance,
 )
 from robot_uncertainty.sim.pick_place import PickPlaceResult, pick_and_place
-from robot_uncertainty.sim.primitives import settle
+from robot_uncertainty.sim.primitives import GRIPPER_OPEN, settle
 from robot_uncertainty.sim.scene import BlockSpec, Placement, TabletopConfig, sample_layout
 from robot_uncertainty.sim.tabletop import TabletopEnv, hand_footprint_half_extent
 
@@ -213,7 +213,7 @@ def row(
         flags=";".join(label.names),
         wrist_deg=round(float(np.degrees(g.wrist_rotation)), 3),
         commanded_face_axis=g.commanded_face_axis,
-        face_axis=g.face_axis,
+        face_axis="" if g.face_axis is None else g.face_axis,  # empty: the close never ran
         timeouts=";".join(result.timeouts),
         unintended_contacts=";".join(
             f"{e.pair}@{e.phase}x{e.steps}:{e.peak_force:.1f}N" for e in result.unintended_contacts
@@ -263,6 +263,20 @@ def row(
             d_max_endpoint_mm=round(1000 * e.max_displacement, 3),
             d_tilt_max_endpoint_deg=round(float(np.degrees(e.tilt_max)), 3),
         )
+    # Abort/termination handling: the original failure, the phases that ran, the
+    # recovery, the settle command and the evaluation-only end-of-attempt diagnostics.
+    withdraw = next((p for p in result.phases if p.name == "withdraw"), None)
+    out.update(
+        close_executed=g.close_executed,
+        abort=result.evidence.abort,
+        phases=";".join(f"{p.name}:{p.steps}" for p in result.phases),
+        withdraw_reached="" if withdraw is None else withdraw.reached,
+        withdraw_steps="" if withdraw is None else withdraw.steps,
+        settle_gripper="open" if result.settle_gripper == GRIPPER_OPEN else "closed",
+        holding=result.holding,
+        scene_problems=";".join(result.scene_problems),
+        readiness_problems=";".join(result.readiness_problems),
+    )
     return out
 
 

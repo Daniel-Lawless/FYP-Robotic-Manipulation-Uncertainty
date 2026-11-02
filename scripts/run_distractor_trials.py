@@ -26,6 +26,14 @@ from robot_uncertainty.sim.tabletop import make_tabletop_env
 from robot_uncertainty.utils.datasets import write_rows
 
 EXPERIMENTS = ("axes", "far", "beside", "carry", "throughput")
+# The controller behaviour these outputs come from, recorded in provenance.json.
+BEHAVIOUR = (
+    "abort/termination handling: a grasp stops at its first movement timeout (after a "
+    "pregrasp or descend timeout, no close and one bounded withdraw), the settle phase "
+    "keeps the last gripper command sent, plus evaluation-only holding, scene and "
+    "readiness diagnostics; see data/validation/README.md. Replaces the M1.3a.1 "
+    "behaviour of data/validation/m1_3a/ (implementation committed as d7f5d66)."
+)
 
 
 def env_with(distractor: BlockSpec | None):
@@ -114,11 +122,13 @@ def summarise(name: str, rows: list[dict]) -> None:
         y = sum(r["y"] for r in group)
         stages = Counter(r["failure_stage"] or "-" for r in group)
         flags = Counter(f for r in group for f in r["flags"].split(";") if f)
-        match = sum(r["commanded_face_axis"] == r["face_axis"] for r in group)
+        # The achieved face axis exists only where the close ran (empty otherwise).
+        measured = [r for r in group if r["face_axis"] != ""]
+        match = sum(r["commanded_face_axis"] == r["face_axis"] for r in measured)
         wall = np.array([r["wall_s"] for r in group])
         print(
             f"{choice}: success {ok}/{len(group)}, y=1 {y}/{len(group)}, stages {dict(stages)}, "
-            f"commanded = actual face axis {match}/{len(group)}"
+            f"commanded = actual face axis {match}/{len(measured)} with a close"
         )
         print(f"  flags {dict(flags) or '{}'}")
         print(
@@ -176,10 +186,11 @@ def provenance(argv: list[str]) -> dict:
         platform=platform.platform(),
         physics=physics,
         command=["python", "scripts/run_distractor_trials.py", *argv],
+        behaviour=BEHAVIOUR,
     )
 
 
-# Writes one CSV per experiment (default results/m1_3a/<experiment>.csv), plus
+# Writes one CSV per experiment (default results/abort_termination/<experiment>.csv), plus
 # sampling_comparison.csv with throughput and provenance.json, and prints a summary.
 # Scenes are explicit and noise-free; see robot_uncertainty.sim.distractor_trials.
 def main() -> None:
@@ -187,7 +198,7 @@ def main() -> None:
     parser.add_argument(
         "--only", action="append", choices=EXPERIMENTS, help="run only this (repeatable)"
     )
-    parser.add_argument("--out-dir", type=Path, default=Path("results/m1_3a"))
+    parser.add_argument("--out-dir", type=Path, default=Path("results/abort_termination"))
     parser.add_argument("--overwrite", action="store_true", help="replace existing CSVs")
     args = parser.parse_args()
     chosen = args.only or list(EXPERIMENTS)

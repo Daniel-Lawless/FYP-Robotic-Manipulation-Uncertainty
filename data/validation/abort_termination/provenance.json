@@ -1,0 +1,68 @@
+{
+ "base_commit": "d7f5d66f76744e29ab8b6cb19eecb367e7f17988",
+ "working_tree_changes": [
+  " M scripts/compare_grasp_alignment.py",
+  " M scripts/demo_top_grasp.py",
+  " M scripts/diagnose_yaw_switch.py",
+  " M scripts/run_distractor_trials.py",
+  " M scripts/run_tabletop_grasp.py",
+  " M src/robot_uncertainty/sim/distractor_trials.py",
+  " M src/robot_uncertainty/sim/outcome.py",
+  " M src/robot_uncertainty/sim/pick_place.py",
+  " M src/robot_uncertainty/sim/primitives.py",
+  " M tests/sim/test_distractor.py",
+  " D tests/sim/test_m1_3a_validation.py",
+  " M tests/sim/test_top_grasp.py",
+  " M tests/test_outcome.py",
+  " M tests/test_validation_data.py",
+  "?? tests/sim/test_abort_termination.py",
+  "?? tests/sim/test_abort_termination_validation.py"
+ ],
+ "source_sha256": {
+  "src/robot_uncertainty/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "src/robot_uncertainty/analysis/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "src/robot_uncertainty/dataset/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "src/robot_uncertainty/ensemble/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "src/robot_uncertainty/intervention/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "src/robot_uncertainty/policies/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "src/robot_uncertainty/rl/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "src/robot_uncertainty/sim/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "src/robot_uncertainty/sim/actions.py": "9697d8fafc7eaef56ed994749daa4ed5a33220d9b59ba731c39ee5a8814b64c4",
+  "src/robot_uncertainty/sim/contact_params.py": "9edf4e60c7a075fbde10f05be3bc1151d0d9f48e617ebf0a1a9134db3c8256bd",
+  "src/robot_uncertainty/sim/contacts.py": "8aecca0ef0d345b78f992a27b77359bd735e1642f26ab82785293835c83d04e2",
+  "src/robot_uncertainty/sim/distractor_trials.py": "53f8bbd2a2fe85ec06eb358469e9924d9839dbbee9900ce6f3b2da592c07ef3f",
+  "src/robot_uncertainty/sim/layouts.py": "71e99e799fdc868ad58e03967fc5156d595a66777b4714cce788f98ebe3c78e9",
+  "src/robot_uncertainty/sim/lift.py": "874678f12822b5052e1539d71a9cd186a61ddbd575c6c46bd040e70578002733",
+  "src/robot_uncertainty/sim/outcome.py": "9432fb3ed7df06ed6a59aa859280413dca6feb01b3de5697d69f7b6f327ff317",
+  "src/robot_uncertainty/sim/pick_place.py": "e605659705b9d9eff858c0a4ce0a0ef988e62330420d823972e311651f8b7ab6",
+  "src/robot_uncertainty/sim/primitives.py": "b19163e37657fbb2842670b6701790371554e2fa56cce47b8aa812fd584bdfa2",
+  "src/robot_uncertainty/sim/scene.py": "8406113279f7e5137addd67e79960573f8de3e6299d29effa7cd230485152020",
+  "src/robot_uncertainty/sim/tabletop.py": "5fb85450e78dd2b30b8994303d0d57d94063bda0b9d2b841f39861cb23b66e27",
+  "src/robot_uncertainty/utils/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "src/robot_uncertainty/utils/datasets.py": "20beca84db41354199f5e5738492b33235ba39fd87f8568561c9d8cbb78ab5d1",
+  "scripts/run_distractor_trials.py": "3f9f26ad84a7534737a68ad575044637164151a4e2c6a0dcc589489606da1437"
+ },
+ "versions": {
+  "python": "3.12.3",
+  "numpy": "1.26.4",
+  "mujoco": "3.9.0",
+  "robosuite": "1.5.2"
+ },
+ "platform": "Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+ "physics": {
+  "lite_physics": true,
+  "model_timestep": 0.002,
+  "control_timestep": 0.05,
+  "substeps_per_control_step": 25,
+  "integrator": "mjINT_EULER",
+  "cone": "mjCONE_ELLIPTIC",
+  "impratio": 20.0
+ },
+ "command": [
+  "python",
+  "scripts/run_distractor_trials.py",
+  "--out-dir",
+  "data/validation/abort_termination"
+ ],
+ "behaviour": "abort/termination handling: a grasp stops at its first movement timeout (after a pregrasp or descend timeout, no close and one bounded withdraw), the settle phase keeps the last gripper command sent, plus evaluation-only holding, scene and readiness diagnostics; see data/validation/README.md. Replaces the M1.3a.1 behaviour of data/validation/m1_3a/ (implementation committed as d7f5d66)."
+}
