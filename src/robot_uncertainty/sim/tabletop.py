@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import mujoco
@@ -34,6 +35,10 @@ INITIAL_MAX_LINEAR_SPEED = 0.005  # m/s
 INITIAL_MAX_ANGULAR_SPEED = 0.05  # rad/s
 INITIAL_MAX_BLOCK_PENETRATION = 0.0001  # m, between two blocks
 INITIAL_MAX_TILT = np.radians(2.0)
+# Largest |norm - 1| accepted for a quaternion given to reset(object_poses=...): far
+# looser than the rounding of a MuJoCo or cos/sin quaternion (about 1e-16), far tighter
+# than a hand-rounded or float32 one, which must be normalised before it is given.
+POSE_QUAT_NORM_TOLERANCE = 1e-9
 
 
 @dataclass(frozen=True)
@@ -75,8 +80,8 @@ class ObjectState:
 class TrueState:
     """Exact simulator state, for validation and outcome labels only."""
 
-    scene_seed: int
-    layout: dict[str, Placement]  # what the generator drew, relative to the table
+    scene_seed: int | None  # None after a reset from explicit object_poses
+    layout: dict[str, Placement]  # what the generator drew, relative to the table; or {}
     objects: tuple[ObjectState, ...]
     eef_position: np.ndarray
     eef_rotation: np.ndarray
@@ -95,6 +100,12 @@ class TabletopEnv(ManipulationEnv):
     physical parameters are fixed by the config, and only their poses change. The
     robot starts every episode at its exact home configuration (no joint noise), the
     canonical decision state of the proposal (Section 2.1).
+
+    Scene metadata: after reset(scene_seed) the scene was drawn by the generator, and
+    scene_seed and layout say what it drew, while object_poses is None. After
+    reset(object_poses=...) nothing was drawn: scene_seed is None, layout is {}, and
+    object_poses is the validated copy of the poses that were written. Neither says
+    where the blocks are after settling or acting; read true_state for that.
     """
 
     def __init__(self, config: TabletopConfig | None = None, seed: int = 0, **kwargs) -> None:
@@ -104,6 +115,8 @@ class TabletopEnv(ManipulationEnv):
         self._scene_seeds = np.random.default_rng(seed)
         self.scene_seed = int(self._scene_seeds.integers(2**31))
         self.layout: dict[str, Placement] = {}
+        self.object_poses: dict[str, np.ndarray] | None = None
+        self._pending_object_poses: dict[str, np.ndarray] | None = None  # see reset
 
         controller_config = load_composite_controller_config(robot="Panda")
         arm_type = controller_config["body_parts"]["right"]["type"]
@@ -121,12 +134,92 @@ class TabletopEnv(ManipulationEnv):
         )
         super().__init__(**{**settings, **kwargs})
 
-    def reset(self, scene_seed: int | None = None):
-        """Start a new scene; scene_seed alone determines its layout."""
-        if scene_seed is None:
-            scene_seed = int(self._scene_seeds.integers(2**31))
-        self.scene_seed = int(scene_seed)
-        return super().reset()
+    def reset(
+        self,
+        scene_seed: int | None = None,
+        *,
+        object_poses: Mapping[str, object] | None = None,
+    ):
+        """Start a new scene; scene_seed alone determines its layout.
+
+        Or, with object_poses, start from exactly these block poses instead of a drawn
+        layout: a mapping from every block name to its free-joint pose (x, y, z, qw, qx,
+        qy, qz), world frame, quaternion in MuJoCo's wxyz order. They are written as
+        given, with zero velocity, after robosuite's reset of the sim and robot, where
+        the generator would place a layout; no upright, height or table/goal check is
+        made (set_layout's rules are for drawn initial scenes), and nothing is drawn
+        from the scene-seed stream. They are checked first (_validated_object_poses);
+        an invalid mapping raises before anything changes. Not with scene_seed.
+        """
+        if object_poses is None:
+            if scene_seed is None:
+                scene_seed = int(self._scene_seeds.integers(2**31))
+            self.scene_seed = int(scene_seed)
+            return super().reset()
+        if scene_seed is not None:
+            raise ValueError("give scene_seed or object_poses, not both")
+        poses = self._validated_object_poses(object_poses)
+        self.scene_seed = None
+        self._pending_object_poses = poses  # read by _reset_internal, inside super().reset()
+        try:
+            return super().reset()
+        finally:
+            self._pending_object_poses = None
+
+    def _validated_object_poses(self, object_poses: Mapping[str, object]) -> dict[str, np.ndarray]:
+        """object_poses as read-only float64 copies, keyed in config order. Raises
+        TypeError if it is not a mapping, else ValueError listing every problem, unless
+        it names each block exactly once and each pose is 7 finite real numbers (not
+        bools or strings) whose quaternion has unit norm within POSE_QUAT_NORM_TOLERANCE.
+        Nothing is normalised or clipped.
+        """
+        if not isinstance(object_poses, Mapping):
+            raise TypeError(f"object_poses must be a mapping, not {type(object_poses).__name__}")
+        names = [spec.name for spec in self.config.blocks]
+        problems = []
+        missing = [n for n in names if n not in object_poses]
+        unknown = [k for k in object_poses if k not in self.blocks]
+        if missing:
+            problems.append(f"missing blocks {missing}")
+        if unknown:
+            problems.append(f"no such blocks in the scene: {unknown!r}")
+        poses = {}
+        for name in names:
+            if name not in object_poses:
+                continue
+            try:
+                pose = np.array(object_poses[name])
+            except ValueError:  # ragged nesting
+                problems.append(f"{name}: pose is not a flat sequence of 7 numbers")
+                continue
+            if pose.dtype.kind not in "iuf":
+                problems.append(f"{name}: pose must hold real numbers, not {pose.dtype}")
+                continue
+            # A bool among numbers is coerced to 0.0 or 1.0 above; look at the elements as
+            # given (an array the caller already made numeric has none left to find).
+            given = np.array(object_poses[name], dtype=object)
+            if any(isinstance(v, (bool, np.bool_)) for v in given.flat):
+                problems.append(f"{name}: pose must hold real numbers, not bools")
+                continue
+            if pose.shape != (7,):
+                problems.append(f"{name}: pose must have shape (7,), not {pose.shape}")
+                continue
+            pose = pose.astype(np.float64)
+            if not np.all(np.isfinite(pose)):
+                problems.append(f"{name}: non-finite pose {pose.tolist()}")
+                continue
+            norm_error = abs(float(np.linalg.norm(pose[3:])) - 1.0)
+            if norm_error > POSE_QUAT_NORM_TOLERANCE:
+                problems.append(
+                    f"{name}: quaternion {pose[3:].tolist()} is not unit "
+                    f"(|norm - 1| = {norm_error:.3g} > {POSE_QUAT_NORM_TOLERANCE:g})"
+                )
+                continue
+            pose.setflags(write=False)
+            poses[name] = pose
+        if problems:
+            raise ValueError("invalid object_poses: " + "; ".join(problems))
+        return poses
 
     # --- model construction --------------------------------------------------------
 
@@ -179,9 +272,21 @@ class TabletopEnv(ManipulationEnv):
 
     def _reset_internal(self) -> None:
         super()._reset_internal()
-        self.layout = sample_layout(self.config, self.scene_seed)
+        poses = self._pending_object_poses
+        if poses is None:
+            self.object_poses = None
+            self.layout = sample_layout(self.config, self.scene_seed)
+            for spec in self.config.blocks:
+                self.set_block_pose(spec.name, self.layout[spec.name])
+            return
+        # Explicit poses: the same writes, at the same point, as set_block_pose.
+        self.layout = {}
+        self.object_poses = dict(poses)
         for spec in self.config.blocks:
-            self.set_block_pose(spec.name, self.layout[spec.name])
+            joint = self.blocks[spec.name].joints[0]
+            self.sim.data.set_joint_qpos(joint, poses[spec.name])
+            self.sim.data.set_joint_qvel(joint, np.zeros(6))
+            self.sim.forward()
 
     def set_block_pose(self, name: str, placement: Placement) -> None:
         """Stand a block upright, at rest, on the table at a planar pose."""
@@ -196,7 +301,8 @@ class TabletopEnv(ManipulationEnv):
     def set_layout(self, placements: dict[str, Placement]) -> None:
         """Place blocks explicitly (diagnostic scenes), upright and at rest.
 
-        Blocks not named keep their current placement in self.layout. The resulting
+        Blocks not named keep their current placement in self.layout, which must then
+        hold them (it is empty after reset(object_poses=...)). The resulting
         layout is checked first, exactly (oriented rectangles, see scene.footprint_distance):
         every footprint on the table, none overlapping another (touching is allowed),
         none intersecting the goal circle. Every given x, y and yaw must be finite first:
@@ -207,6 +313,9 @@ class TabletopEnv(ManipulationEnv):
         unknown = set(placements) - set(self.blocks)
         if unknown:
             raise ValueError(f"no such blocks in the scene: {sorted(unknown)}")
+        unplaced = set(self.blocks) - set(placements) - set(self.layout)
+        if unplaced:  # after reset(object_poses=...): no layout to check the others against
+            raise ValueError(f"no layout for {sorted(unplaced)}: name every block")
         nonfinite = [
             f"{n} has a non-finite pose {p}"
             for n, p in placements.items()
