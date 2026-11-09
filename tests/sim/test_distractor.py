@@ -92,6 +92,69 @@ def test_invalid_layouts_are_rejected_and_change_nothing(env, layout, problem) -
     assert np.array_equal(env.sim.data.qpos, before)
 
 
+def layout_state(env) -> tuple:
+    data = env.sim.data._data
+    return (
+        data.qpos.copy(), data.qvel.copy(), data.qacc_warmstart.copy(), data.time,
+        dict(env.layout),
+    )  # fmt: skip
+
+
+def same_layout_state(a: tuple, b: tuple) -> bool:
+    return all(np.array_equal(x, y) for x, y in zip(a[:3], b[:3], strict=True)) and a[3:] == b[3:]
+
+
+NAN, INF = float("nan"), float("inf")
+VALID = {TARGET: Placement(0, -0.1, 0), DISTRACTOR: Placement(0.1, -0.1, 0)}
+
+
+@pytest.mark.parametrize(
+    "name, placement",
+    [
+        (TARGET, Placement(NAN, -0.1, 0)),
+        (TARGET, Placement(0, NAN, 0)),
+        (TARGET, Placement(INF, -0.1, 0)),
+        (TARGET, Placement(0, -INF, 0)),
+        (TARGET, Placement(0, -0.1, NAN)),
+        (TARGET, Placement(0, -0.1, INF)),
+        (DISTRACTOR, Placement(0.1, -0.1, -INF)),
+    ],
+    ids=["nan-x", "nan-y", "inf-x", "-inf-y", "nan-yaw", "inf-yaw", "distractor--inf-yaw"],
+)
+def test_non_finite_placements_are_rejected_and_change_nothing(env, name, placement) -> None:
+    env.reset(scene_seed=0)
+    before = layout_state(env)
+    layout = {**VALID, name: placement}
+    with pytest.raises(ValueError, match=f"invalid layout: {name} has a non-finite pose"):
+        env.set_layout(layout)
+    assert same_layout_state(layout_state(env), before)
+    with pytest.raises(ValueError, match="non-finite"):  # alone, as well as with others
+        env.set_layout({name: placement})
+    assert same_layout_state(layout_state(env), before)
+    # The rejection leaves nothing behind: the valid layout then gives a fresh env's state.
+    env.set_layout(VALID)
+    settle(env)
+    assert env.check_initial_state() == []
+    fresh = make_tabletop_env(CONFIG, seed=0)
+    try:
+        fresh.reset(scene_seed=0)
+        fresh.set_layout(VALID)
+        settle(fresh)
+        assert same_layout_state(layout_state(env), layout_state(fresh))
+    finally:
+        fresh.close()
+
+
+def test_non_finite_check_comes_before_the_geometric_checks(env) -> None:
+    """A layout with both problems names the non-finite pose; finite layouts are still
+    checked geometrically exactly as before (see the test above this one)."""
+    env.reset(scene_seed=0)
+    overlapping = {TARGET: Placement(0, -0.1, 0), DISTRACTOR: Placement(0.04, -0.1, NAN)}
+    with pytest.raises(ValueError, match="non-finite") as error:
+        env.set_layout(overlapping)
+    assert "overlaps" not in str(error.value)
+
+
 def test_touching_layout_is_valid_and_every_block_starts_upright(env) -> None:
     target = Placement(0.0, -0.1, 0.3)
     beside = place_beside(target, CONFIG.blocks[0], DISTRACTOR_TALL, 0.0, 0.3, 0.3)

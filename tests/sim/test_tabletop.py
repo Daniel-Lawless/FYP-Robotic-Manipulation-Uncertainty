@@ -5,7 +5,9 @@ import pytest
 
 mujoco = pytest.importorskip("mujoco")
 pytest.importorskip("robosuite")
+from robot_uncertainty.sim import contacts  # noqa: E402
 from robot_uncertainty.sim.contacts import record_grasp  # noqa: E402
+from robot_uncertainty.sim.pick_place import StepMonitor  # noqa: E402
 from robot_uncertainty.sim.primitives import (  # noqa: E402
     PALM_DEPTH,
     box_yaw,
@@ -281,3 +283,123 @@ def test_same_scene_seed_gives_identical_grasp(env) -> None:
         assert result.control_steps == first.control_steps
         np.testing.assert_array_equal(result.object_final, first.object_final)
         np.testing.assert_array_equal(qpos, first_qpos)
+
+
+# --- record_grasp's env.step wrapper -------------------------------------------------
+
+
+def same_samples(a: list, b: list) -> bool:
+    def same(x, y) -> bool:
+        return (
+            (x.palm_clearance, x.palm_contact, x.palm_force, x.pad_forces)
+            == (y.palm_clearance, y.palm_contact, y.palm_force, y.pad_forces)
+        ) and all(np.array_equal(p, q) for p, q in zip(x.pad_points, y.pad_points, strict=True))
+
+    return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b, strict=True))
+
+
+def recorded(env, scene_seed: int = 0):
+    """A settled scene, then record_grasp: the result, samples and final qpos."""
+    env.reset(scene_seed=scene_seed)
+    settle(env)
+    result, samples = record_grasp(env, "target")
+    return result, samples, env.sim.data.qpos.copy()
+
+
+def counting_wrapper(env, calls: list):
+    """An instance-level env.step wrapper, like the viewer's paced step."""
+    step = env.step
+
+    def wrapped(action):
+        calls.append(len(calls))
+        return step(action)
+
+    return wrapped
+
+
+def test_record_grasp_records_without_changing_the_grasp(env) -> None:
+    env.reset(scene_seed=0)
+    settle(env)
+    plain = grasp_block_from_above(env, "target")
+    plain_qpos = env.sim.data.qpos.copy()
+    result, samples, qpos = recorded(env)
+    assert "step" not in env.__dict__  # no instance attribute left: class lookup again
+    assert len(samples) == result.control_steps == plain.control_steps
+    assert [(p.name, p.steps) for p in result.phases] == [(p.name, p.steps) for p in plain.phases]
+    np.testing.assert_array_equal(result.object_final, plain.object_final)
+    np.testing.assert_array_equal(qpos, plain_qpos)
+
+
+def test_record_grasp_restores_an_existing_wrapper_exactly(env) -> None:
+    reference = recorded(env)
+    calls: list = []
+    wrapper = counting_wrapper(env, calls)
+    env.step = wrapper
+    try:
+        result, samples, qpos = recorded(env)
+        assert env.__dict__["step"] is wrapper
+        # The outer wrapper saw every step (settle's too), and nothing it records changed.
+        assert len(calls) == 5 + result.control_steps
+        assert same_samples(samples, reference[1])
+        np.testing.assert_array_equal(qpos, reference[2])
+    finally:
+        del env.step
+
+
+def test_record_grasp_nests_with_step_monitors_in_either_order(env, monkeypatch) -> None:
+    reference = recorded(env)
+    calls: list = []
+    outer = counting_wrapper(env, calls)
+    env.step = outer
+    try:
+        # A monitor around record_grasp: record_grasp hands back the monitor's wrapper.
+        env.reset(scene_seed=0)
+        settle(env)
+        with StepMonitor(env, "target") as monitor:
+            inside = env.__dict__["step"]
+            result, samples = record_grasp(env, "target")
+            assert env.__dict__["step"] is inside
+        assert env.__dict__["step"] is outer
+        assert len(monitor.pairs) == result.control_steps
+        assert same_samples(samples, reference[1])
+
+        # A monitor inside record_grasp (around the grasp itself).
+        real = contacts.grasp_block_from_above
+        seen = {}
+
+        def monitored(env, *args, **kwargs):
+            with StepMonitor(env, "target") as inner:
+                out = real(env, *args, **kwargs)
+            seen["inner"] = inner
+            return out
+
+        monkeypatch.setattr(contacts, "grasp_block_from_above", monitored)
+        result, samples, qpos = recorded(env)
+        assert env.__dict__["step"] is outer
+        assert len(seen["inner"].pairs) == len(samples) == result.control_steps
+        assert same_samples(samples, reference[1])
+        np.testing.assert_array_equal(qpos, reference[2])
+    finally:
+        del env.step
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["no-wrapper", "wrapper"])
+def test_record_grasp_cleans_up_after_an_exception(env, monkeypatch, existing) -> None:
+    def failing(env, *args, **kwargs):
+        env.step(np.zeros(7))  # one recorded step, then a failure mid-grasp
+        raise RuntimeError("inside the grasp")
+
+    monkeypatch.setattr(contacts, "grasp_block_from_above", failing)
+    env.reset(scene_seed=0)
+    settle(env)
+    calls: list = []
+    if existing:
+        env.step = counting_wrapper(env, calls)
+    wrapper = env.__dict__.get("step")
+    try:
+        with pytest.raises(RuntimeError, match="inside the grasp"):
+            record_grasp(env, "target")
+        assert env.__dict__.get("step") is wrapper  # None: no stale instance attribute
+        assert len(calls) == int(existing)
+    finally:
+        env.__dict__.pop("step", None)

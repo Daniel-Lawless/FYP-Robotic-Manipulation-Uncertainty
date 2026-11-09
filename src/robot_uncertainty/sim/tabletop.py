@@ -199,12 +199,21 @@ class TabletopEnv(ManipulationEnv):
         Blocks not named keep their current placement in self.layout. The resulting
         layout is checked first, exactly (oriented rectangles, see scene.footprint_distance):
         every footprint on the table, none overlapping another (touching is allowed),
-        none intersecting the goal circle. Raises ValueError and changes nothing if a
-        check fails; nothing is adjusted. Settle afterwards, then check_initial_state.
+        none intersecting the goal circle. Every given x, y and yaw must be finite first:
+        NaN slips through the geometric comparisons, and MuJoCo answers a NaN pose by
+        silently resetting the whole simulation. Raises ValueError and changes nothing if
+        a check fails; nothing is adjusted. Settle afterwards, then check_initial_state.
         """
         unknown = set(placements) - set(self.blocks)
         if unknown:
             raise ValueError(f"no such blocks in the scene: {sorted(unknown)}")
+        nonfinite = [
+            f"{n} has a non-finite pose {p}"
+            for n, p in placements.items()
+            if not np.all(np.isfinite([p.x, p.y, p.yaw]))
+        ]
+        if nonfinite:
+            raise ValueError("invalid layout: " + "; ".join(nonfinite))
         layout = {**self.layout, **placements}
         specs = {b.name: b for b in self.config.blocks}
         corners = {n: footprint_corners(specs[n], p) for n, p in layout.items()}

@@ -12,6 +12,7 @@ from robot_uncertainty.sim.tabletop import TabletopEnv, grasp_block_from_above
 
 PALM = "gripper0_right_hand_collision"
 PADS = ("gripper0_right_finger1_pad_collision", "gripper0_right_finger2_pad_collision")
+_UNSET = object()  # record_grasp: env had no instance-level step attribute
 
 
 @dataclass(frozen=True)
@@ -24,18 +25,6 @@ class ContactSample:
     pad_forces: tuple[float, float]  # total normal force on each pad, N
     pad_points: tuple[np.ndarray, np.ndarray]  # each pad's contact points, block frame
 
-
-# Two kinds of measurement are kept apart:
-# - actual contacts: entries in MuJoCo's contact list for the live simulation, with the
-#   normal force each one carries;
-# - geometric clearance: the signed palm-block distance from MuJoCo's collider, computed
-#   on a copy of the model with a detection margin on the palm. Within that margin the
-#   collider reports the pair with its true distance (negative means penetration). Up to
-#   a 10 cm margin, penetration depths match the live simulation's own contacts to within
-#   0.15 mm; at 50 cm they drift by up to 0.3 mm, while separations agree at any margin.
-#   So the smallest margin that reports the pair is used: 5 cm, then any wider ones.
-# mj_geomDistance is not used: for the Panda palm mesh against a box it returns spurious
-# zeros while the true gap is several centimetres.
 class ContactProbe:
     """Measures palm clearance and pad contacts against one block of a TabletopEnv."""
 
@@ -105,10 +94,14 @@ def record_grasp(
 
     Sample i follows control step i + 1; result.phases gives each phase's step count,
     in order, so samples can be split by phase. The env's step is wrapped only for the
-    duration of the grasp.
+    duration of the grasp, even if it raises: on exit env.step is again exactly what it
+    was (an existing instance-level wrapper, such as the viewer's paced step or a
+    StepMonitor's, or else no instance attribute), so it nests and composes like
+    StepMonitor.
     """
     probe = ContactProbe(env, block, margins)
     samples: list[ContactSample] = []
+    saved = env.__dict__.get("step", _UNSET)
     step = env.step
 
     def recording_step(action):
@@ -120,5 +113,8 @@ def record_grasp(
     try:
         result = grasp_block_from_above(env, block, grasp_height)
     finally:
-        del env.step
+        if saved is _UNSET:
+            env.__dict__.pop("step", None)  # class lookup again, as before the grasp
+        else:
+            env.step = saved
     return result, samples
