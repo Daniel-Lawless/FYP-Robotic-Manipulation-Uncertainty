@@ -290,6 +290,8 @@ INVALID = {
     "true-in-quaternion": VALID | {TARGET: (0.0, -0.1, 0.84, True, 0.0, 0.0, 0.0)},
     "numpy-false-in-position": VALID | {TARGET: [np.False_, -0.1, 0.84, 1.0, 0.0, 0.0, 0.0]},
     "numpy-true-in-quaternion": VALID | {DISTRACTOR: (0.1, -0.1, 0.9, np.True_, 0, 0, 0)},
+    "numpy-0d-false-in-position": VALID | {TARGET: [np.array(False), -0.1, 0.84, 1, 0, 0, 0]},
+    "numpy-0d-true-in-quaternion": VALID | {DISTRACTOR: (0.1, -0.1, 0.9, np.array(True), 0, 0, 0)},
     "bool-in-object-array": VALID
     | {TARGET: np.array([0.0, -0.1, 0.84, True, 0.0, 0.0, 0.0], dtype=object)},
     "complex": VALID | {TARGET: np.array(VALID[TARGET], dtype=complex)},
@@ -369,6 +371,8 @@ NUMERIC_FORMS = {
     "numpy-ints": lambda p: [np.int64(v) for v in p],
     "float64-array": lambda p: np.array(p, dtype=np.float64),
     "int-array": lambda p: np.array(p, dtype=np.int32),
+    "0d-float-arrays": lambda p: [np.array(float(v)) for v in p],
+    "0d-int-arrays": lambda p: [np.array(int(v)) for v in p],
 }
 
 

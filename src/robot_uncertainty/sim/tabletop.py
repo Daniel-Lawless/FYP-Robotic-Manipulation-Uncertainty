@@ -195,10 +195,15 @@ class TabletopEnv(ManipulationEnv):
             if pose.dtype.kind not in "iuf":
                 problems.append(f"{name}: pose must hold real numbers, not {pose.dtype}")
                 continue
-            # A bool among numbers is coerced to 0.0 or 1.0 above; look at the elements as
-            # given (an array the caller already made numeric has none left to find).
+            # A bool among numbers (a Python or NumPy bool, or a 0-d bool array) is coerced
+            # to 0.0 or 1.0 above; look at the elements as given (an array the caller
+            # already made numeric has none left to find).
             given = np.array(object_poses[name], dtype=object)
-            if any(isinstance(v, (bool, np.bool_)) for v in given.flat):
+            if any(
+                isinstance(v, (bool, np.bool_))
+                or (isinstance(v, np.ndarray) and v.dtype.kind == "b")
+                for v in given.flat
+            ):
                 problems.append(f"{name}: pose must hold real numbers, not bools")
                 continue
             if pose.shape != (7,):
