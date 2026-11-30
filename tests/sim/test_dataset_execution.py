@@ -57,7 +57,9 @@ def plan_dir(config, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def session(config, plan_dir):
-    s = Session(config, diagnostic=True)  # the working tree is uncommitted: identity modified
+    # diagnostic=True accepts a clean or modified identity, so the shared session works in
+    # either repository state; tests that need specific provenance pin it (pin_git).
+    s = Session(config, diagnostic=True)
     s.bootstrap(loads_lines(read_bytes(plan_dir / "plan" / "roots_planned.jsonl")))
     yield s
     s.close()
@@ -277,12 +279,40 @@ def test_codec_and_feature_inconsistencies_are_fatal(monkeypatch, session, besid
             session.process(beside, beside["root_id"])
 
 
+def pin_git(patch, *, modified: bool) -> None:
+    """Pin what R4's identity probe reads from git, as test_replay pins replay._git, so a
+    test's provenance does not depend on whether the working tree happens to be committed.
+    R4 still derives the status itself: "modified" from a reported change, "clean" from
+    none (spec: identity status is clean only for committed, unmodified sources)."""
+    real = replay._git
+
+    def git(*args):
+        if args[:1] == ("status",):
+            return " M src/robot_uncertainty/dataset/pinned_edit.py" if modified else ""
+        if args[:2] == ("rev-parse", "HEAD"):
+            return "f" * 40
+        return real(*args)
+
+    patch.setattr(replay, "_git", git)
+
+
+def statuses(out):
+    """The R4 identity statuses a dataset directory's stored identities carry."""
+    from robot_uncertainty.dataset.execution import identity_from_json
+
+    return {identity_from_json(loads(read_bytes(p))).status for p in (out / "identities").iterdir()}
+
+
 @pytest.fixture(scope="module")
 def executed(plan_dir, session, tmp_path_factory):
-    """The two smoke roots, executed once (4 executions); tests copy it before changing it."""
+    """The two smoke roots, executed once (4 executions) with diagnostic (modified)
+    provenance established explicitly; tests copy it before changing it."""
     out = tmp_path_factory.mktemp("executed") / "smoke"
     shutil.copytree(plan_dir, out)
-    storage.execute(out, session)
+    with pytest.MonkeyPatch.context() as patch:
+        pin_git(patch, modified=True)
+        storage.execute(out, session)
+    assert statuses(out) == {"modified"}
     return out
 
 
@@ -293,8 +323,9 @@ def test_the_pipeline_assembles_validates_and_regenerates(
     shutil.copytree(executed, out1)
     storage.write_plan(out2, config)
     assert read_bytes(out1 / "plan" / "plan.json") == read_bytes(out2 / "plan" / "plan.json")
+    assert statuses(out1) == {"modified"}  # diagnostic provenance, established by the fixture
     with pytest.raises(DatasetError, match="diagnostic"):
-        storage.assemble(out1)  # the identity is modified: not an analysis dataset
+        storage.assemble(out1)  # not an analysis dataset without the explicit opt-in
     real_rename = os.rename
     with monkeypatch.context() as patch:  # killed between staging and the rename
 
@@ -315,7 +346,9 @@ def test_the_pipeline_assembles_validates_and_regenerates(
         open_for_analysis(out1)
     assert open_for_analysis(out1, allow_diagnostic=True) == out1 / "dataset"
 
-    storage.execute(out2, session)  # an independent regeneration with the same identity
+    with monkeypatch.context() as patch:  # an independent regeneration, same full identity
+        pin_git(patch, modified=True)
+        storage.execute(out2, session)
     real_write = storage.atomic_write
     with monkeypatch.context() as patch:  # killed after the rename, before FINALISED
 
@@ -545,6 +578,9 @@ def test_analysis_entry_points_refuse_a_falsely_clean_provenance(executed, tmp_p
     out = tampered_copy(executed, tmp_path)
     storage.assemble(out, allow_diagnostic=True)
     provenance = loads(read_bytes(out / "provenance.json"))
+    # The identities say modified, so the honest provenance is diagnostic; claiming otherwise
+    # is a contradiction whatever the state of the working tree.
+    assert statuses(out) == {"modified"} and provenance["diagnostic"] is True
     provenance["diagnostic"] = False
     data = dumps(provenance)
     (out / "provenance.json").write_bytes(data)
@@ -554,4 +590,33 @@ def test_analysis_entry_points_refuse_a_falsely_clean_provenance(executed, tmp_p
     with pytest.raises(IntegrityError):
         open_for_analysis(out)
     with pytest.raises(IntegrityError):  # opting in to diagnostics never excuses contradictions
+        open_for_analysis(out, allow_diagnostic=True)
+
+
+def test_a_clean_provenance_dataset_is_analysis_ready(plan_dir, session, tmp_path):
+    """Clean provenance, established explicitly (4 executions of the same two roots): no
+    opt-in is needed, and the opposite contradiction (clean identities, provenance claiming
+    diagnostic) is refused."""
+    from robot_uncertainty.dataset.files import dumps, sha256
+    from robot_uncertainty.dataset.validate import load_flat42
+
+    out = tmp_path / "clean"
+    shutil.copytree(plan_dir, out)
+    with pytest.MonkeyPatch.context() as patch:
+        pin_git(patch, modified=False)
+        storage.execute(out, session)
+    assert statuses(out) == {"clean"}
+    provenance = storage.assemble(out)  # no diagnostic opt-in needed
+    assert provenance["diagnostic"] is False
+    assert validate_dataset(out)["diagnostic"] is False
+    assert open_for_analysis(out) == out / "dataset"
+    assert load_flat42(out)["x"].shape == (4, 42)
+    provenance = loads(read_bytes(out / "provenance.json"))
+    provenance["diagnostic"] = True
+    data = dumps(provenance)
+    (out / "provenance.json").write_bytes(data)
+    finalised = loads(read_bytes(out / "FINALISED"))
+    finalised["provenance_sha256"] = sha256(data)
+    (out / "FINALISED").write_bytes(dumps(finalised))
+    with pytest.raises(IntegrityError):
         open_for_analysis(out, allow_diagnostic=True)
