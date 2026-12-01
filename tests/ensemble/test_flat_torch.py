@@ -237,6 +237,7 @@ def test_run_writes_reloadable_outputs_and_records_settings(original_run, raw):
     out = original_run
     pred = load_npz(read_bytes(out / "predictions.npz"))
     np.testing.assert_array_equal(pred["example_id"], raw["flat42"]["example_id"])
+    assert "source_dataset" not in pred and "source_row" not in pred  # dev1 format unchanged
     ensemble = tr.load_ensemble(out, repetition=0)
     z = ensemble.logits(raw["flat42"]["x"])
     assert z.dtype == np.float64 and z.tobytes() == pred["logits"][0].tobytes()
@@ -424,7 +425,7 @@ def test_pilot_reproduction_is_rejected_before_anything(tmp_path, monkeypatch, s
 def test_both_dataset_bundles_are_protected_in_both_modes(tmp_path):
     default = inspect.signature(tr.run_command).parameters["immutable"].default
     assert default is tr.IMMUTABLE_DATASETS
-    assert [p.name for p in default] == ["pilot-v1.h3TpoT", "dev1-v1.MBZjkR"]
+    assert [p.name for p in default] == ["pilot-v1.h3TpoT", "dev1-v1.MBZjkR", "dev2-v1.vH246rAT"]
 
     def never(*args):
         raise AssertionError("read before the output location was accepted")

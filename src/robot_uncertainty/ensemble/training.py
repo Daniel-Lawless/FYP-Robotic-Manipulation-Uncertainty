@@ -5,6 +5,10 @@ assembled flat42 rows are the only network inputs. Selection (repetition count, 
 contingency grid, early stopping) reads training and validation rows only and is locked
 before any other split is predicted. Nothing here calibrates, evaluates shift or uses a
 test split.
+
+dev-union (owner-approved fixed refit) trains the same architecture on Dev1 and Dev2,
+each validated by the same gate and joined in memory (compose_union); no dataset is
+merged, copied or rewritten.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from robot_uncertainty.dataset.files import (
     loads_lines,
     npz_bytes,
     read_bytes,
+    sha256,
 )
 from robot_uncertainty.dataset.observations import FLAT42_NAMES
 from robot_uncertainty.dataset.planning import _unit_hash
@@ -51,9 +56,25 @@ REPRESENTATION = f"flat42/v{FLAT42_VERSION}"
 IMMUTABLE_DATASETS = (
     Path.home() / "fyp-data/m2/pilot-v1.h3TpoT",
     Path.home() / "fyp-data/m2/dev1-v1.MBZjkR",
+    Path.home() / "fyp-data/m2/dev2-v1.vH246rAT",
 )
 # Retained outputs a scientific run may never write into, besides the inputs.
-RETAINED_OUTPUTS = (Path.home() / "fyp-data/m2/dev1-novelty-v1.WNYJ0A",)
+RETAINED_OUTPUTS = (
+    Path.home() / "fyp-data/m2/dev1-novelty-v1.WNYJ0A",
+    Path.home() / "fyp-data/m2/acceptance.81UuG7",
+    Path.home() / "fyp-data/m2/models/flat42-dev1.0Bsb8prD",
+    Path.home() / "fyp-data/m2/models/flat42-pilot-smoke.NFJnW3JQ",
+)
+RUN_MARKER = "run_config.json"  # every completed trainer run holds one at its root
+UNION_KIND = "dev-union"
+KINDS = ("pilot-smoke", "dev1", UNION_KIND)
+# The frozen development union: each pool and the predecessors it must be validated with,
+# in the canonical union order (dataset id order; the caller's order never matters).
+UNION_POOLS = {"dev1": ("pilot",), "dev2": ("dev1", "pilot")}
+UNION_ROW_ORDER = (
+    "pools in dataset-id order (dev1, then dev2); within a pool, its stored flat42 projection order"
+)
+UNION_REPETITIONS = 5
 # Identity fields a reproduction must match (the path may legitimately differ).
 DETERMINISTIC_IDENTITY = (
     "dataset_id",
@@ -63,7 +84,9 @@ DETERMINISTIC_IDENTITY = (
     "manifest_deterministic_sha256",
     "predecessors",
 )
-ALLOWED_REPETITIONS = (3, 5)
+ALLOWED_REPETITIONS = {"dev1": (3, 5), UNION_KIND: (UNION_REPETITIONS,)}
+# A union pool's record also names its plan and declared predecessors.
+UNION_IDENTITY = (*DETERMINISTIC_IDENTITY, "plan_sha256", "declared_predecessors")
 EXIT_ERROR, EXIT_CHECK_FAILED = 1, 2
 THREAD_VARIABLES = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
 
@@ -82,26 +105,31 @@ class Settings:
 SPEC = Settings()
 
 
-def fitting_record(settings: Settings) -> dict:
+def fitting_record(settings: Settings, kind: str = "dev1") -> dict:
     """The effective fitting settings and fixed protocol constants, as recorded."""
-    return loads(
-        dumps(
-            {
-                **asdict(settings),
-                "loss": "BCEWithLogits",
-                "optimiser": "Adam",
-                "betas": list(flat.ADAM_BETAS),
-                "eps": flat.ADAM_EPS,
-                "early_stopping": "strict decrease (min_delta 0), earliest tie, best state "
-                "restored; stop after `patience` non-improving epochs or at `max_epochs`",
-                "default_config": list(DEFAULT_CONFIG),
-                "grid": [list(c) for c in GRID],
-                "fractions": [str(f) for f in FRACTIONS],
-                "timing_limit_s": TIMING_LIMIT_S,
-                "delta": DELTA,
-            }
+    record = {
+        **asdict(settings),
+        "loss": "BCEWithLogits",
+        "optimiser": "Adam",
+        "betas": list(flat.ADAM_BETAS),
+        "eps": flat.ADAM_EPS,
+        "early_stopping": "strict decrease (min_delta 0), earliest tie, best state "
+        "restored; stop after `patience` non-improving epochs or at `max_epochs`",
+    }
+    if kind == UNION_KIND:
+        record["schedule"] = (
+            "fixed refit: 5 independent repetitions of 5 members at the default "
+            "configuration; no learning curve, timing rule, grid or expansion decision"
         )
-    )
+        record["configuration"] = list(DEFAULT_CONFIG)
+        record["repetitions"] = UNION_REPETITIONS
+    else:
+        record["default_config"] = list(DEFAULT_CONFIG)
+        record["grid"] = [list(c) for c in GRID]
+        record["fractions"] = [str(f) for f in FRACTIONS]
+        record["timing_limit_s"] = TIMING_LIMIT_S
+        record["delta"] = DELTA
+    return loads(dumps(record))
 
 
 def seed_record() -> dict:
@@ -144,6 +172,8 @@ def read_validated(dataset: Path, predecessor_paths: dict) -> dict:
                 "deterministic_sha256"
             ],
             "predecessors": sorted(predecessor_paths),
+            "plan_sha256": sha256(read_bytes(dataset / "plan" / "plan.json")),
+            "declared_predecessors": config["predecessors"],
         },
     }
 
@@ -160,6 +190,8 @@ class Table:
     slot: np.ndarray
     y: np.ndarray  # 1 success, 0 failure or abort, NaN technical
     report: dict = field(default_factory=dict)
+    source: np.ndarray | None = None  # union only: each row's dataset id
+    source_row: np.ndarray | None = None  # union only: its row in that dataset's flat42
 
     @property
     def labelled(self) -> np.ndarray:
@@ -248,6 +280,98 @@ def reconciliation(table: Table, statuses: np.ndarray, roots: dict) -> dict:
             "incomplete_pairs": len(technical_roots),
             "status": {str(s): int((m & (statuses == s)).sum()) for s in sorted(set(statuses[m]))},
             "success_prevalence": float(table.y[labelled].mean()) if labelled.any() else None,
+        }
+    return out
+
+
+# --- the development union (dev1 ∪ dev2) --------------------------------------------------------
+
+
+def compose_union(raws) -> tuple[Table, dict]:
+    """Dev1 ∪ Dev2 in memory. Each pool is joined and checked by build_table exactly as a
+    single dataset is; the union then requires the two development pools, their validated
+    predecessors, Dev2 planned on this Dev1 and both on the same pilot, one split salt,
+    and disjoint example, root and family ids. Rows follow UNION_ROW_ORDER. Splits, labels,
+    slots and inputs are copied unchanged; nothing is resplit, deduplicated or rewritten."""
+    by_id = {}
+    for raw in raws:
+        name = raw["identity"]["dataset_id"]
+        if name in by_id:
+            raise DatasetError(f"{name} is supplied twice")
+        by_id[name] = raw
+    if set(by_id) != set(UNION_POOLS):
+        raise DatasetError(f"the development union is {sorted(UNION_POOLS)}, not {sorted(by_id)}")
+    ids = {name: by_id[name]["identity"] for name in UNION_POOLS}
+    declared = {
+        name: {p["dataset_id"]: p for p in identity["declared_predecessors"]}
+        for name, identity in ids.items()
+    }
+    for name, required in UNION_POOLS.items():
+        if ids[name]["role"] != "development":
+            raise DatasetError(f"{name} has role {ids[name]['role']!r}, not development")
+        if ids[name]["predecessors"] != sorted(required) or sorted(declared[name]) != sorted(
+            required
+        ):
+            raise DatasetError(f"{name} must be validated with predecessors {sorted(required)}")
+    dev1, planned_on = ids["dev1"], declared["dev2"]["dev1"]
+    if (planned_on["config_id"], planned_on["plan_sha256"]) != (
+        dev1["config_id"],
+        dev1["plan_sha256"],
+    ):
+        raise DatasetError("dev2 was not planned on this dev1")
+    if declared["dev2"]["pilot"] != declared["dev1"]["pilot"]:
+        raise DatasetError("dev1 and dev2 declare different pilots")
+    if len({identity["split_salt"] for identity in ids.values()}) != 1:
+        raise DatasetError("dev1 and dev2 use different split salts")
+    tables = {name: build_table(by_id[name]) for name in UNION_POOLS}
+    for key in ("example_id", "root_id", "family_id"):
+        owner = {}
+        for name, table in tables.items():
+            for value in sorted(set(getattr(table, key).tolist())):
+                if owner.setdefault(value, name) != name:
+                    raise DatasetError(f"{key} {value!r} occurs in both {owner[value]} and {name}")
+
+    def cat(attr):
+        return np.concatenate([getattr(t, attr) for t in tables.values()])
+
+    union = Table(
+        x=cat("x"),
+        example_id=cat("example_id"),
+        root_id=cat("root_id"),
+        family_id=cat("family_id"),
+        split=cat("split"),
+        slot=cat("slot"),
+        y=cat("y"),
+        source=np.concatenate([np.full(len(t.y), name) for name, t in tables.items()]),
+        source_row=np.concatenate([np.arange(len(t.y), dtype=np.int64) for t in tables.values()]),
+    )
+    union.report.update(
+        pools={name: t.report for name, t in tables.items()},
+        combined=_merge_reconciliation(union, [t.report for t in tables.values()]),
+    )
+    identity = {
+        "union": list(UNION_POOLS),
+        "pools": [ids[name] for name in UNION_POOLS],
+        "pilot": declared["dev1"]["pilot"],
+        "row_order": UNION_ROW_ORDER,
+    }
+    return union, identity
+
+
+def _merge_reconciliation(union: Table, reports: list) -> dict:
+    out = {}
+    for split in SPLITS:
+        parts = [r[split] for r in reports]
+        status = {}
+        for part in parts:
+            for name, count in part["status"].items():
+                status[name] = status.get(name, 0) + count
+        labelled = (union.split == split) & union.labelled
+        counts = ("admitted_roots", "inadmissible_roots", "examples", "labelled", "technical")
+        out[split] = {
+            **{k: sum(p[k] for p in parts) for k in (*counts, "incomplete_pairs")},
+            "status": dict(sorted(status.items())),
+            "success_prevalence": float(union.y[labelled].mean()) if labelled.any() else None,
         }
     return out
 
@@ -564,6 +688,59 @@ def run_pilot_smoke(raw: dict, settings=SPEC) -> dict:
     }
 
 
+def run_union(table: Table, identity: dict, settings=SPEC) -> dict:
+    """The owner-approved fixed refit on the composed union: a fresh scaler on labelled
+    union train rows; UNION_REPETITIONS independent ensembles at the default configuration,
+    fresh weights, checkpoints chosen on supported labelled union validation rows. No
+    learning curve, timing rule, grid or expansion decision. The base-rate comparison is
+    descriptive only. Every split is predicted after all fitting has finished."""
+    train = np.flatnonzero((table.split == "train") & table.labelled)
+    scaler = flat.Standardiser.fit(table.x[train])
+    val = evaluation_rows(table, scaler, "validation")
+    fits = [
+        fit_ensemble(table, train, scaler, Fraction(1), r, DEFAULT_CONFIG, settings, val)
+        for r in range(UNION_REPETITIONS)
+    ]
+    nll = [_val_scores(e, table, val)["ensemble_nll"] for e in fits]
+    prevalence = float(table.y[train].mean())
+    comparator = sig.constant_nll(prevalence, table.y[val])
+    logits = np.stack([flat.ensemble_logits(e.models, scaler.transform(table.x)) for e in fits])
+
+    def by_pool(rows):
+        return {name: int((table.source[rows] == name).sum()) for name in UNION_POOLS}
+
+    labelled_val = np.flatnonzero((table.split == "validation") & table.labelled)
+    refit = {
+        "procedure": fitting_record(settings, UNION_KIND)["schedule"],
+        "repetitions": UNION_REPETITIONS,
+        "configuration": {"width": DEFAULT_CONFIG[0], "weight_decay": DEFAULT_CONFIG[1]},
+        "training_rows": int(train.size),
+        "training_rows_by_pool": by_pool(train),
+        "masked": [n for n, m in zip(FLAT42_NAMES, scaler.mask, strict=True) if m],
+        "checkpoint_validation_rows": int(val.size),
+        "checkpoint_validation_rows_by_pool": by_pool(val),
+        "validation_unsupported_excluded": int(labelled_val.size - val.size),
+        "base_rate_descriptive": {
+            "training_prevalence": prevalence,
+            "comparator_validation_nll": comparator,
+            "per_repetition_validation_nll": nll,
+            "mean_ensemble_validation_nll": float(np.mean(nll)),
+            "beats_comparator": float(np.mean(nll)) < comparator,
+            "note": "descriptive; no selection or action depends on it",
+        },
+    }
+    return {
+        "table": table,
+        "identity": identity,
+        "scalers": {Fraction(1): scaler},
+        "fits": fits,
+        "retained": fits,
+        "logits": logits,
+        "union_refit": refit,
+        "metrics": [retained_metrics(e, table, scaler) for e in fits],
+    }
+
+
 # --- outputs and reloading --------------------------------------------------------------------
 
 
@@ -629,6 +806,9 @@ def write_outputs(
         "repetitions": np.array([f.repetition for f in result["retained"]], dtype="<i8"),
         "member_order": np.array([f"member{k}" for k in range(len(result["retained"][0].members))]),
     }
+    if table.source is not None:  # union: each row's dataset and its row there
+        arrays["source_dataset"] = table.source.astype("<U16")
+        arrays["source_row"] = table.source_row.astype("<i8")
     if "logits" in result:
         arrays["logits"] = result["logits"]  # (repetitions, examples, members)
         for name, values in _signal_arrays(result["logits"]).items():
@@ -647,7 +827,7 @@ def write_outputs(
             "weight_decay": result["retained"][0].weight_decay,
             "parameters_per_member": flat.parameter_count(flat.make_member(0, width)),
         },
-        "training": fitting_record(settings),
+        "training": fitting_record(settings, kind),
         "seeds": seed_record(),
         "fractions": {
             "order": "training families by (salted hash u, family id); each fraction is "
@@ -676,6 +856,12 @@ def write_outputs(
         },
         "selection": result.get("selection"),
         "pilot_check": result.get("check"),
+        **({"union_refit": result["union_refit"]} if "union_refit" in result else {}),
+        **(
+            {"unsupported_by_pool": _unsupported_by_pool(table, unsupported)}
+            if table.source is not None
+            else {}
+        ),
         "retained_metrics": result["metrics"],
         "selected_epochs": {
             f"rep{f.repetition}": [m.best_epoch for m in f.members] for f in result["retained"]
@@ -690,6 +876,20 @@ def write_outputs(
     }
     create_new(out_dir / "summary.json", dumps(summary))
     return summary
+
+
+def _unsupported_by_pool(table: Table, unsupported: np.ndarray) -> dict:
+    out = {}
+    for name in UNION_POOLS:
+        pool = table.source == name
+        out[name] = {
+            s: {
+                "rows": int(unsupported[(table.split == s) & pool].any(axis=1).sum()),
+                "denominator": int(((table.split == s) & pool).sum()),
+            }
+            for s in SPLITS
+        }
+    return out
 
 
 def _signal_arrays(logits: np.ndarray) -> dict:
@@ -764,29 +964,52 @@ def load_ensemble(out_dir: Path, repetition: int = 0) -> FlatEnsemble:
 # --- command line -----------------------------------------------------------------------------
 
 
-def check_record(recorded: dict, settings: Settings) -> None:
+def check_record(recorded: dict, settings: Settings, kind: str = "dev1") -> None:
     """Refuse, before reading or fitting, a record this replay could not reproduce."""
     if not isinstance(recorded, dict):
         raise DatasetError("the reproduced record is not a run configuration")
     expected = {
-        "kind": "dev1",
+        "kind": kind,
         "representation": {"name": REPRESENTATION, "names": list(FLAT42_NAMES)},
-        "training": fitting_record(settings),
+        "training": fitting_record(settings, kind),
         "seeds": seed_record(),
     }
     for key, value in expected.items():
         if recorded.get(key) != value:
             raise DatasetError(f"the reproduced record's {key} differs from this replay")
     repetitions = recorded.get("repetitions")
-    if type(repetitions) is not int or repetitions not in ALLOWED_REPETITIONS:
+    if type(repetitions) is not int or repetitions not in ALLOWED_REPETITIONS[kind]:
         raise DatasetError(f"the reproduced record's repetitions {recorded.get('repetitions')!r}")
 
 
 def check_identity(recorded: dict, identity: dict) -> None:
     dataset = recorded.get("dataset") or {}
+    if "pools" in identity:  # a union: every pool, in order, plus its plan and predecessors
+        pools = dataset.get("pools") or []
+        if len(pools) != len(identity["pools"]) or any(
+            a.get(key) != b[key]
+            for a, b in zip(pools, identity["pools"], strict=False)
+            for key in UNION_IDENTITY
+        ):
+            raise DatasetError("the reproduced record is for another development union")
+        for key in ("union", "pilot", "row_order"):
+            if dataset.get(key) != identity[key]:
+                raise DatasetError(
+                    f"the reproduced record is for another development union ({key})"
+                )
+        return
     for key in DETERMINISTIC_IDENTITY:
         if dataset.get(key) != identity[key]:
             raise DatasetError(f"the reproduced record is for another dataset ({key})")
+
+
+def refuse_inside_trainer_run(out_dir) -> None:
+    """Refuse an output inside any completed trainer run, listed or not: no resolved
+    ancestor (symlinks followed) may hold the run marker. Nothing is created here."""
+    resolved = Path(out_dir).resolve()
+    for directory in (resolved, *resolved.parents):
+        if (directory / RUN_MARKER).is_file():
+            raise DatasetError(f"refusing to write inside the protected trainer run {directory}")
 
 
 def _compare_reproduction(original: Path, out_dir: Path) -> dict:
@@ -813,6 +1036,11 @@ def _compare_reproduction(original: Path, out_dir: Path) -> dict:
         "member_order_identical": a["member_order"].tolist() == b["member_order"].tolist(),
         "repetitions_identical": a["repetitions"].tolist() == b["repetitions"].tolist(),
     }
+    if "source_dataset" in a or "source_dataset" in b:  # union row provenance
+        checks["source_rows_identical"] = all(
+            k in a and k in b and a[k].tolist() == b[k].tolist()
+            for k in ("source_dataset", "source_row")
+        )
     return {"original": str(original), **checks, "identical": all(checks.values())}
 
 
@@ -822,42 +1050,56 @@ def run_command(
     out_dir,
     *,
     pilot=None,
+    dev2=None,
     reproduce=None,
     reader=read_validated,
     settings=SPEC,
     protect=RETAINED_OUTPUTS,
     immutable=IMMUTABLE_DATASETS,
 ) -> dict:
-    """Check the request, protect the outputs, validate once, fit and write.
-    kind: 'pilot-smoke' or 'dev1'. Both known dataset bundles are protected in both."""
+    """Check the request, protect the outputs, validate once per dataset, fit and write.
+    kind: 'pilot-smoke', 'dev1' or 'dev-union' (dataset is then dev1, with dev2 given).
+    Every known dataset bundle and retained output is protected in every mode."""
     from robot_uncertainty.analysis.outputs import prepare_output_dir
     from robot_uncertainty.dataset.cli import PROJECT_ROOT
 
-    if kind not in ("pilot-smoke", "dev1"):
+    if kind not in KINDS:
         raise ValueError(f"unknown command {kind!r}")
     if kind == "pilot-smoke" and reproduce is not None:
         raise DatasetError("only a dev1 run can be reproduced; pilot-smoke takes no record")
-    if kind == "dev1" and pilot is None:
-        raise DatasetError("dev1 needs the pilot predecessor")
+    if kind != "pilot-smoke" and pilot is None:
+        raise DatasetError(f"{kind} needs the pilot predecessor")
+    if (kind == UNION_KIND) != (dev2 is not None):
+        raise DatasetError("dev-union, and only dev-union, takes dev2")
     recorded = None
     if reproduce is not None:
         recorded = loads(read_bytes(Path(reproduce)))
-        check_record(recorded, settings)
+        check_record(recorded, settings, kind)
     dataset = Path(dataset)
     original = Path(reproduce).parent if reproduce is not None else None
-    protected = [PROJECT_ROOT, dataset, pilot, original, *immutable, *protect]
+    protected = [PROJECT_ROOT, dataset, pilot, dev2, original, *immutable, *protect]
+    refuse_inside_trainer_run(out_dir)
     out_dir = prepare_output_dir(out_dir, protected)
     runtime = flat.configure_runtime()
     if kind == "pilot-smoke":
         raw = reader(dataset, {})
-        result = run_pilot_smoke(raw, settings)
-    else:
+        result, identity = run_pilot_smoke(raw, settings), raw["identity"]
+    elif kind == "dev1":
         raw = reader(dataset, {"pilot": Path(pilot)})
         if recorded is not None:
             check_identity(recorded, raw["identity"])
         repetitions = recorded["repetitions"] if recorded is not None else None
-        result = run_dev1(raw, settings, repetitions=repetitions)
-    summary = write_outputs(out_dir, result, raw["identity"], runtime, kind, settings)
+        result, identity = run_dev1(raw, settings, repetitions=repetitions), raw["identity"]
+    else:
+        raws = [
+            reader(dataset, {"pilot": Path(pilot)}),
+            reader(Path(dev2), {"pilot": Path(pilot), "dev1": dataset}),
+        ]
+        table, identity = compose_union(raws)
+        if recorded is not None:
+            check_identity(recorded, identity)
+        result = run_union(table, identity, settings)
+    summary = write_outputs(out_dir, result, identity, runtime, kind, settings)
     if original is not None:
         summary["reproduction"] = _compare_reproduction(original, out_dir)
         create_new(out_dir / "reproduction.json", dumps(summary["reproduction"]))
@@ -878,18 +1120,32 @@ def exit_status(summary: dict) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="train_m2_flat", description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("pilot-smoke", "dev1"))
-    parser.add_argument("--dataset", type=Path, required=True, help="generation root")
-    parser.add_argument("--pilot", type=Path, help="pilot generation root (dev1 predecessor)")
+    parser.add_argument("command", choices=KINDS)
+    parser.add_argument("--dataset", type=Path, help="generation root (pilot-smoke, dev1)")
+    parser.add_argument("--pilot", type=Path, help="pilot generation root (a predecessor)")
+    parser.add_argument("--dev1", type=Path, help="dev1 generation root (dev-union)")
+    parser.add_argument("--dev2", type=Path, help="dev2 generation root (dev-union)")
     parser.add_argument("--out-dir", type=Path, required=True, help="fresh external directory")
-    parser.add_argument("--reproduce-config", type=Path, help="an earlier dev1 run_config.json")
+    parser.add_argument(
+        "--reproduce-config", type=Path, help="an earlier dev1 or dev-union run_config.json"
+    )
     args = parser.parse_args(argv)
+    if args.command == UNION_KIND:
+        missing = [f"--{n}" for n in ("pilot", "dev1", "dev2") if getattr(args, n) is None]
+        if missing or args.dataset is not None:
+            parser.error("dev-union takes --pilot, --dev1 and --dev2 (not --dataset)")
+        dataset = args.dev1
+    else:
+        if args.dataset is None or args.dev1 is not None or args.dev2 is not None:
+            parser.error(f"{args.command} takes --dataset (not --dev1 or --dev2)")
+        dataset = args.dataset
     try:
         summary = run_command(
             args.command,
-            args.dataset,
+            dataset,
             args.out_dir,
             pilot=args.pilot,
+            dev2=args.dev2,
             reproduce=args.reproduce_config,
             reader=read_validated,
             settings=SPEC,
@@ -897,11 +1153,6 @@ def main(argv: list[str] | None = None) -> int:
     except (DatasetError, OSError, ValueError) as error:
         print(f"error: {type(error).__name__}: {error}", file=sys.stderr)
         return EXIT_ERROR
-    print(
-        json.dumps(
-            {k: summary.get(k) for k in ("selection", "pilot_check", "reproduction")},
-            indent=1,
-            default=str,
-        )
-    )
+    keys = ("selection", "union_refit", "pilot_check", "reproduction")
+    print(json.dumps({k: summary[k] for k in keys if k in summary}, indent=1, default=str))
     return exit_status(summary)
