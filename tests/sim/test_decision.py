@@ -41,10 +41,17 @@ from robot_uncertainty.sim.decision import (  # noqa: E402
 from robot_uncertainty.sim.distractor_trials import carry_path_scenes, start  # noqa: E402
 from robot_uncertainty.sim.pick_place import pick_and_place  # noqa: E402
 from robot_uncertainty.sim.primitives import settle  # noqa: E402
+from robot_uncertainty.sim.replay import (  # noqa: E402
+    compare_replays,
+    execute_from_snapshot,
+    make_action_spec,
+)
 from robot_uncertainty.sim.scene import (  # noqa: E402
     DISTRACTOR_TALL,
     BlockSpec,
+    Placement,
     TabletopConfig,
+    sample_layout,
 )
 from robot_uncertainty.sim.tabletop import TabletopEnv, make_tabletop_env  # noqa: E402
 
@@ -982,3 +989,98 @@ def test_rng_advancement_does_not_change_the_state(env, snapshot) -> None:
     restore_decision(env, snapshot)
     assert differing(values(env), expected) == []
     assert repr(env.rng.bit_generator.state) != rng_at_decision  # advanced, not rewound
+
+
+# --- construction-time poses (initial_object_poses) ---------------------------------------
+
+DENSE = TabletopConfig(
+    blocks=(BlockSpec("target"),)
+    + tuple(dataclasses.replace(DISTRACTOR_TALL, name=f"distractor_{i}") for i in range(8))
+)
+# The target in the middle of a 3 x 3 grid of 11 cm pitch, eight tall distractors around
+# it: every footprint on the table, clear of the goal and at least 6 cm from the next.
+_GRID = [(x, y) for x in (-0.11, 0.0, 0.11) for y in (-0.18, -0.07, 0.04)]
+_GRID.remove((0.0, -0.07))
+DENSE_LAYOUT = {"target": Placement(0.0, -0.07, 0.0)} | {
+    f"distractor_{i}": Placement(x, y, 0.0) for i, (x, y) in enumerate(_GRID)
+}
+
+
+def test_invalid_initial_poses_are_rejected_before_the_model_is_built(monkeypatch) -> None:
+    calls = []
+
+    def refuse(self):
+        calls.append(self)
+        raise RuntimeError("model built")
+
+    monkeypatch.setattr(TabletopEnv, "_load_model", refuse)
+    missing = {"target": [0.0, -0.1, 0.84, 1.0, 0.0, 0.0, 0.0]}
+    with pytest.raises(ValueError, match="missing blocks"):
+        make_decision_env(WITH_DISTRACTOR, initial_object_poses=missing)
+    with pytest.raises(TypeError, match="must be a mapping"):
+        make_decision_env(WITH_DISTRACTOR, initial_object_poses=list(missing.items()))
+    assert calls == []
+
+
+def test_the_default_construction_still_draws_a_generator_layout(monkeypatch) -> None:
+    drawn = []
+
+    def recording(config, scene_seed):
+        drawn.append(scene_seed)
+        return sample_layout(config, scene_seed)
+
+    monkeypatch.setattr("robot_uncertainty.sim.tabletop.sample_layout", recording)
+    env = make_decision_env(WITH_DISTRACTOR, seed=0)
+    try:
+        assert drawn == [int(np.random.default_rng(0).integers(2**31))]
+        assert env.scene_seed == drawn[0] and env.object_poses is None
+        assert env.layout == sample_layout(WITH_DISTRACTOR, drawn[0]) != {}
+    finally:
+        env.close()
+
+
+def test_initial_poses_leave_the_baseline_snapshots_and_replays_unchanged(denv) -> None:
+    initial = generated_object_poses(WITH_DISTRACTOR, 123)
+    explicit = make_decision_env(WITH_DISTRACTOR, seed=0, initial_object_poses=initial)
+    try:
+        assert explicit.scene_seed is None and explicit.layout == {}
+        assert decision._BASELINES[explicit].fingerprint == decision._BASELINES[denv].fingerprint
+        scene = carry_path_scenes(count=1)[0]
+        sources = [
+            dict(scene_seed=11),
+            dict(object_poses=layout_object_poses(WITH_DISTRACTOR, scene.layout)),
+        ]
+        for kwargs in sources:
+            a, b = prepare_decision(denv, **kwargs), prepare_decision(explicit, **kwargs)
+            assert (a.snapshot_id, a.state_id, a.compatibility_id) == (
+                b.snapshot_id,
+                b.state_id,
+                b.compatibility_id,
+            )
+            assert encode_snapshot(a) == encode_snapshot(b)
+        action = make_action_spec(target="target")
+        reference = execute_from_snapshot(denv, a, action)
+        replayed = execute_from_snapshot(explicit, a, action)
+        comparison = compare_replays(reference, replayed)
+        assert comparison.verdict == "identical" and comparison.differences == ()
+        assert replayed.record_id == reference.record_id
+    finally:
+        explicit.close()
+
+
+def test_a_dense_scene_is_built_prepared_restored_and_executed() -> None:
+    poses = layout_object_poses(DENSE, DENSE_LAYOUT)
+    env = make_decision_env(DENSE, seed=0, initial_object_poses=poses)
+    try:
+        assert env.sim.model.nq == 7 + 2 + 7 * 9  # arm, fingers, nine free blocks
+        assert env.scene_seed is None and env.layout == {}
+        snapshot = prepare_decision(env, object_poses=poses, lineage=DecisionLineage(label="d8"))
+        assert len(env.observe().objects) == 9
+        observation = restore_decision(env, snapshot)
+        assert [o.name for o in observation.objects] == [b.name for b in DENSE.blocks]
+        assert_state_identity(env, snapshot)
+        record = execute_from_snapshot(env, snapshot, make_action_spec(target="target"))
+        assert record.status in ("success", "failure", "abort"), record.error
+        assert record.error == "" and record.outcome is not None
+    finally:
+        env.close()

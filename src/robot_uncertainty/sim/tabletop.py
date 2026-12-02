@@ -80,7 +80,7 @@ class ObjectState:
 class TrueState:
     """Exact simulator state, for validation and outcome labels only."""
 
-    scene_seed: int | None  # None after a reset from explicit object_poses
+    scene_seed: int | None  # None after a reset (or construction) from explicit poses
     layout: dict[str, Placement]  # what the generator drew, relative to the table; or {}
     objects: tuple[ObjectState, ...]
     eef_position: np.ndarray
@@ -105,18 +105,44 @@ class TabletopEnv(ManipulationEnv):
     scene_seed and layout say what it drew, while object_poses is None. After
     reset(object_poses=...) nothing was drawn: scene_seed is None, layout is {}, and
     object_poses is the validated copy of the poses that were written. Neither says
-    where the blocks are after settling or acting; read true_state for that.
+    where the blocks are after settling or acting; read true_state for that. The same
+    holds for the reset robosuite runs while the env is built (see __init__).
     """
 
-    def __init__(self, config: TabletopConfig | None = None, seed: int = 0, **kwargs) -> None:
+    def __init__(
+        self,
+        config: TabletopConfig | None = None,
+        seed: int = 0,
+        *,
+        initial_object_poses: Mapping[str, object] | None = None,
+        **kwargs,
+    ) -> None:
+        """Build the env; robosuite resets it once while building it (_reset_internal).
+
+        By default that reset draws a scene seed from the env's own stream (seeded by
+        seed) and places the generator's layout for it, as reset() does. With
+        initial_object_poses it places exactly those block poses instead, as
+        reset(object_poses=...) does: they are validated first
+        (_validated_object_poses), so an invalid mapping raises before any model is
+        built; nothing is drawn from the scene-seed stream; and after construction
+        scene_seed is None, layout is {} and object_poses is the validated copy. They
+        are used for that one reset only, never by a later reset. For configurations
+        the generator cannot place (sample_layout fails for dense scenes).
+        """
         self.config = config or TabletopConfig()
         self.table_offset = np.array([0.0, 0.0, self.config.table_height])
         # Scene seeds for resets that do not name one, drawn from the env's own seed.
         self._scene_seeds = np.random.default_rng(seed)
-        self.scene_seed = int(self._scene_seeds.integers(2**31))
         self.layout: dict[str, Placement] = {}
         self.object_poses: dict[str, np.ndarray] | None = None
         self._pending_object_poses: dict[str, np.ndarray] | None = None  # see reset
+        self.scene_seed: int | None
+        if initial_object_poses is None:
+            initial = None
+            self.scene_seed = int(self._scene_seeds.integers(2**31))
+        else:
+            initial = self._validated_object_poses(initial_object_poses)  # needs config only
+            self.scene_seed = None
 
         controller_config = load_composite_controller_config(robot="Panda")
         arm_type = controller_config["body_parts"]["right"]["type"]
@@ -132,7 +158,12 @@ class TabletopEnv(ManipulationEnv):
             ignore_done=True,
             seed=seed,
         )
-        super().__init__(**{**settings, **kwargs})
+        # Read by the _reset_internal that robosuite's __init__ runs, as in reset().
+        self._pending_object_poses = initial
+        try:
+            super().__init__(**{**settings, **kwargs})
+        finally:
+            self._pending_object_poses = None
 
     def reset(
         self,
@@ -178,7 +209,8 @@ class TabletopEnv(ManipulationEnv):
         names = [spec.name for spec in self.config.blocks]
         problems = []
         missing = [n for n in names if n not in object_poses]
-        unknown = [k for k in object_poses if k not in self.blocks]
+        known = set(names)  # from the config, so this runs before _load_model too
+        unknown = [k for k in object_poses if k not in known]
         if missing:
             problems.append(f"missing blocks {missing}")
         if unknown:
@@ -488,7 +520,8 @@ def grasp_block_from_above(
 
 
 def make_tabletop_env(config: TabletopConfig | None = None, seed: int = 0, **kwargs) -> TabletopEnv:
-    """A headless TabletopEnv; kwargs override robosuite settings, e.g. to add a viewer."""
+    """A headless TabletopEnv; kwargs override robosuite settings, e.g. to add a viewer,
+    except initial_object_poses, which goes to TabletopEnv itself (see __init__)."""
     return TabletopEnv(config, seed=seed, **kwargs)
 
 

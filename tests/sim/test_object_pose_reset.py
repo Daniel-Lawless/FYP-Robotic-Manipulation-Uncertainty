@@ -19,6 +19,7 @@ from robot_uncertainty.sim.scene import (  # noqa: E402
 )
 from robot_uncertainty.sim.tabletop import (  # noqa: E402
     POSE_QUAT_NORM_TOLERANCE,
+    TabletopEnv,
     make_tabletop_env,
 )
 
@@ -450,3 +451,114 @@ def test_set_layout_needs_every_block_after_an_explicit_reset(env) -> None:
     full = {TARGET: Placement(0.0, -0.1, 0.0), DISTRACTOR: Placement(0.1, -0.1, 0.0)}
     env.set_layout(full)
     assert env.layout == full
+
+
+# --- construction-time poses (initial_object_poses) ---------------------------------------
+
+
+@pytest.fixture
+def load_model_calls(monkeypatch) -> list:
+    """Calls of TabletopEnv._load_model, each refused, so no model is ever built."""
+    calls = []
+
+    def refuse(self):
+        calls.append(self)
+        raise RuntimeError("model built")
+
+    monkeypatch.setattr(TabletopEnv, "_load_model", refuse)
+    return calls
+
+
+@pytest.mark.parametrize("poses", INVALID.values(), ids=INVALID.keys())
+def test_invalid_initial_poses_are_rejected_before_the_model_is_built(
+    load_model_calls, poses
+) -> None:
+    with pytest.raises(ValueError, match="invalid object_poses"):
+        make_tabletop_env(CONFIG, seed=0, initial_object_poses=poses)
+    assert load_model_calls == []
+
+
+def test_non_mapping_initial_poses_are_rejected_before_the_model_is_built(
+    load_model_calls,
+) -> None:
+    with pytest.raises(TypeError, match="must be a mapping"):
+        make_tabletop_env(CONFIG, seed=0, initial_object_poses=[(TARGET, VALID[TARGET])])
+    assert load_model_calls == []
+    # The spy does intercept construction: valid poses get as far as building the model.
+    with pytest.raises(RuntimeError, match="model built"):
+        make_tabletop_env(CONFIG, seed=0, initial_object_poses=VALID)
+    assert len(load_model_calls) == 1
+
+
+def test_initial_poses_are_written_exactly_and_used_for_construction_only(ref) -> None:
+    given = {
+        TARGET: [0.03, -0.12, TABLE_Z + 0.07, *tilted(np.radians(25), (1, 2, 0))],
+        DISTRACTOR: np.array([-0.05, 0.02, TABLE_Z + 0.2, *tilted(np.radians(120), (0, 0, 1))]),
+    }
+    expected = {n: np.array(p, dtype=np.float64) for n, p in given.items()}
+    env = make_tabletop_env(CONFIG, seed=3, initial_object_poses=given)
+    try:
+        # Nothing drawn: no scene seed, no layout, the scene-seed stream untouched.
+        assert env.scene_seed is None and env.layout == {}
+        truth = env.true_state()
+        assert truth.scene_seed is None and truth.layout == {}
+        assert env._pending_object_poses is None
+        fresh = np.random.default_rng(3)
+        assert env._scene_seeds.bit_generator.state == fresh.bit_generator.state
+        for name, pose in expected.items():
+            assert np.array_equal(block_qpos(env, name), pose)
+            assert np.array_equal(block_qvel(env, name), np.zeros(6))
+            recorded = env.object_poses[name]
+            assert np.array_equal(recorded, pose) and recorded.dtype == np.float64
+            assert not recorded.flags.writeable
+        given[TARGET][0] = 99.0  # a copy: the caller's mapping can't change the record
+        given[DISTRACTOR][0] = 99.0
+        assert env.object_poses[TARGET][0] == 0.03 and env.object_poses[DISTRACTOR][0] == -0.05
+        # The robot starts as after any reset.
+        ref.reset(object_poses=expected)
+        robot, ref_robot = env.robots[0], ref.robots[0]
+        assert np.array_equal(
+            env.sim.data.qpos[robot._ref_joint_pos_indexes],
+            ref.sim.data.qpos[ref_robot._ref_joint_pos_indexes],
+        )
+
+        # Later resets work as usual and never fall back on the initial poses.
+        env.reset(object_poses=VALID)
+        for name in (TARGET, DISTRACTOR):
+            assert np.array_equal(block_qpos(env, name), VALID[name])
+            assert np.array_equal(env.object_poses[name], VALID[name])
+        assert env.scene_seed is None and env.layout == {}
+        env.reset(scene_seed=5)
+        ref.reset(scene_seed=5)
+        assert same(checked_state(env), checked_state(ref))
+        assert env.scene_seed == 5 and env.layout == sample_layout(CONFIG, 5)
+        assert env.object_poses is None and env._pending_object_poses is None
+        env.reset()  # unseeded: the first seed of the stream, which construction left unused
+        assert env.scene_seed == int(fresh.integers(2**31))
+        assert env.layout == sample_layout(CONFIG, env.scene_seed) and env.object_poses is None
+        generated = generator_poses(env, env.scene_seed)
+        for name in (TARGET, DISTRACTOR):
+            assert np.array_equal(block_qpos(env, name), generated[name])
+    finally:
+        env.close()
+
+
+def test_a_failing_construction_clears_the_initial_poses(monkeypatch) -> None:
+    original = TabletopEnv._reset_internal
+    built = []
+
+    def failing(self):
+        built.append(self)
+        assert self._pending_object_poses is not None  # the construction reset reads them
+        original(self)
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(TabletopEnv, "_reset_internal", failing)
+    with pytest.raises(RuntimeError, match="injected"):
+        make_tabletop_env(CONFIG, seed=0, initial_object_poses=VALID)
+    monkeypatch.undo()
+    assert len(built) == 1
+    try:
+        assert built[0]._pending_object_poses is None
+    finally:
+        built[0].close()  # the half-built env's simulation

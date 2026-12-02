@@ -338,13 +338,26 @@ def _copy(value):
     return value.copy() if isinstance(value, np.ndarray) else value
 
 
-def make_decision_env(config: TabletopConfig | None = None, *, seed: int = 0) -> TabletopEnv:
+def make_decision_env(
+    config: TabletopConfig | None = None,
+    *,
+    seed: int = 0,
+    initial_object_poses: Mapping[str, object] | None = None,
+) -> TabletopEnv:
     """A headless TabletopEnv (make_tabletop_env, default robosuite settings) whose model
     and configuration, as created, become its trusted baseline for prepare_decision and
     restore_decision. Only envs made here are accepted: an env made otherwise may already
     have been changed, and the baseline is never taken from, or replaced by, a later state.
-    seed seeds the env's random streams, none of which a decision state depends on."""
-    env = make_tabletop_env(config, seed=seed)
+    seed seeds the env's random streams, none of which a decision state depends on.
+
+    initial_object_poses, if given, are the block poses for the one reset robosuite runs
+    while building the env, in place of a generator layout (which sample_layout cannot
+    draw for dense configurations). They are validated as reset(object_poses=...)
+    validates them, before the simulation is built (ValueError or TypeError), and used
+    for that construction-time reset only: neither the baseline (model and configuration)
+    nor any decision state depends on them, since every construction resets from its own
+    inputs."""
+    env = make_tabletop_env(config, seed=seed, initial_object_poses=initial_object_poses)
     problems = _profile_problems(env)
     if problems:  # make_tabletop_env changed under us
         env.close()
