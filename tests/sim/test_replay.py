@@ -1657,19 +1657,43 @@ def test_k1_genuine_records_are_bound_and_round_trip(single, beside, base) -> No
         rebuild(r)  # revalidates
     assert record.trace.observed_objects == ("target",)
     assert base[0].trace.observed_objects == ("target", "distractor")
-    assert replay.RECORD_VERSION == 2
+    assert replay.RECORD_VERSION == 3 and replay.OUTCOME_VERSION == 2
 
 
-def test_k1_records_of_the_previous_version_are_refused(base) -> None:
+def test_k1_records_of_the_previous_versions_are_refused(base) -> None:
     payload = encode_replay(base[0])
 
-    def previous(header):
+    def version_1(header):
+        drop_path(header, (*RECORD, "perturbation"))
         drop_path(header, (*RECORD, "snapshot"))
         set_path(header, (*RECORD, "version"), 1)
 
-    with pytest.raises(ReplayError) as caught:
-        decode_replay(edited(payload, previous))
-    assert type(caught.value) is ReplayError
+    def version_2(header):  # a record of the previous layout, as written before Option C
+        drop_path(header, (*RECORD, "perturbation"))
+        set_path(header, (*RECORD, "version"), 2)
+        drop_path(header, (*RECORD, "outcome", "fields", "nominal_grasp_yaw"))
+        set_path(header, (*RECORD, "outcome", "fields", "version"), 1)
+
+    def version_2_layout_with_version_3(header):  # the layout alone is also refused
+        drop_path(header, (*RECORD, "perturbation"))
+
+    for edit in (version_1, version_2, version_2_layout_with_version_3):
+        with pytest.raises(ReplayError) as caught:
+            decode_replay(edited(payload, edit))
+        assert type(caught.value) is ReplayError
+    # The identity names the semantic versions it ran under; earlier ones are refused.
+    assert ("perturbation", 1) in base[0].identity.semantic_versions
+    with pytest.raises(ReplayError, match="semantic versions"):
+        replay._new_identity(
+            **{
+                **replay._fields(base[0].identity, "status", "implementation_id", "identity_id"),
+                "semantic_versions": tuple(
+                    (n, v - 1 if n in ("outcome", "record", "primitive", "outcome_rules") else v)
+                    for n, v in replay.SEMANTIC_VERSIONS
+                    if n != "perturbation"
+                ),
+            }
+        )
 
 
 ARRAY_DESCRIPTORS = {
@@ -1709,3 +1733,437 @@ def test_k4_valid_empty_and_full_rank_arrays_round_trip(base, zero_step, actions
         assert encode_replay(decode_replay(payload)) == payload
     assert zero_step.trace.commands.shape == (0, 7)
     assert decode_action(encode_action(actions[0])) == actions[0]
+
+
+# --- Option C: the perturbation contract --------------------------------------------------
+
+from robot_uncertainty.sim import perturbation as perturbation_module  # noqa: E402
+from robot_uncertainty.sim.actions import execution_heading  # noqa: E402
+from robot_uncertainty.sim.perturbation import (  # noqa: E402
+    manual_perturbation,
+    sample_perturbation,
+    zero_perturbation,
+)
+from robot_uncertainty.sim.primitives import heading, top_down_rotation  # noqa: E402
+from robot_uncertainty.sim.scene import Placement  # noqa: E402
+
+
+def f8(value) -> bytes:
+    return struct.pack("<d", value)
+
+
+def leaf(record, path: str):
+    """A float or bool result leaf of a complete record, decoded (R3 _encode)."""
+    raw = dict(record.outcome.result)[path]
+    if raw[:1] == b"D":
+        return struct.unpack("<d", raw[1:9])[0]
+    assert raw in (b"T", b"F"), path
+    return raw == b"T"
+
+
+def phase_end_rows(record) -> dict[str, int]:
+    """Control row (0 is the restored state) at the end of each phase that ran."""
+    rows, total = {}, 0
+    for name, _, steps, _, _ in record.outcome.phases:
+        total += steps
+        rows[name] = total
+    return rows
+
+
+@pytest.fixture(scope="module")
+def perturbed(denv, beside, actions):
+    """beside0's successful candidate B under a fixed Option C draw."""
+    p = sample_perturbation(0.004, 0.03, ("tests", "beside0", "B", "0"))
+    return p, execute_from_snapshot(denv, beside, actions[1], perturbation=p)
+
+
+def test_unperturbed_records_carry_no_perturbation(base, single) -> None:
+    for record in (*base, single[1]):
+        o = record.outcome
+        assert record.perturbation is None
+        assert f8(o.grasp_yaw) == f8(o.nominal_grasp_yaw)
+        assert leaf(record, "result.grasp.nominal_target_yaw") == o.nominal_grasp_yaw
+
+
+def test_the_zero_perturbation_is_the_unperturbed_execution(denv, beside, actions, base) -> None:
+    signed = manual_perturbation(-0.0, -0.0, -0.0)
+    for action, reference in zip(actions, base, strict=True):  # an abort and a success
+        for p in (zero_perturbation(), signed):
+            record = execute_from_snapshot(denv, beside, action, perturbation=p)
+            assert record.perturbation == p and record.status == reference.status
+            assert record.trace.trace_id == reference.trace.trace_id
+            assert record.outcome.outcome_id == reference.outcome.outcome_id
+            assert record.final_state_id == reference.final_state_id
+            assert record.record_id != reference.record_id
+            comparison = compare_replays(reference, record)
+            assert comparison.verdict == "different_perturbation" and not comparison.approved
+            assert comparison.prerequisites == ("perturbation",)
+            assert comparison.differences == () and comparison.category == ""
+        assert f8(signed.dx) == f8(-0.0)  # kept as given, applied as no offset
+
+
+def test_a_fixed_perturbation_replays_exactly(denv, beside, actions, base, perturbed) -> None:
+    p, first = perturbed
+    execute_from_snapshot(denv, beside, actions[0])  # other history in between
+    again = execute_from_snapshot(denv, beside, actions[1], perturbation=p)
+    comparison = compare_replays(first, again)
+    assert comparison.verdict == "identical" and comparison.approved
+    assert first.record_id == again.record_id and again.perturbation == p
+    decoded = decode_replay(encode_replay(first))
+    assert decoded.perturbation == p and compare_replays(decoded, first).approved
+    assert encode_replay(decoded) == encode_replay(first)
+    # Against the unperturbed record: the perturbation is the (only) prerequisite, and
+    # the executions really differ.
+    versus = compare_replays(base[1], first)
+    assert versus.verdict == "different_perturbation" and versus.prerequisites == ("perturbation",)
+    assert versus.category == "commands" and versus.differences
+    o = first.outcome
+    assert f8(o.nominal_grasp_yaw) == f8(base[1].outcome.grasp_yaw)
+    assert f8(o.grasp_yaw) == f8(o.nominal_grasp_yaw + p.dyaw)
+
+
+def test_the_offset_is_applied_once_to_the_grasp_and_compensated_after_it(
+    monkeypatch, denv, beside, actions
+) -> None:
+    calls: list[tuple[str, np.ndarray, np.ndarray]] = []
+    move_to = primitives.OSCArm.move_to
+
+    def recording(self, name, target_pos, target_rot=primitives.TOP_DOWN, *args, **kwargs):
+        calls.append((name, np.array(target_pos, dtype=float), np.array(target_rot)))
+        return move_to(self, name, target_pos, target_rot, *args, **kwargs)
+
+    p = manual_perturbation(0.006, -0.004, 0.05)
+    monkeypatch.setattr(primitives.OSCArm, "move_to", recording)
+    plain = execute_from_snapshot(denv, beside, actions[1])
+    nominal = {name: (pos, rot) for name, pos, rot in calls}
+    calls.clear()
+    record = execute_from_snapshot(denv, beside, actions[1], perturbation=p)
+    monkeypatch.undo()
+    moved = {name: (pos, rot) for name, pos, rot in calls}
+    assert [c[0] for c in calls] == ["pregrasp", "descend", "lift", "carry", "lower", "retract"]
+
+    # Exactly the same command arithmetic as top_grasp, applied once.
+    yaw = record.outcome.nominal_grasp_yaw + p.dyaw
+    grasp = nominal["descend"][0] + np.array([p.dx, p.dy, 0.0])
+    expected = {
+        "pregrasp": grasp + [0.0, 0.0, 0.10],
+        "descend": grasp,
+        "lift": grasp + [0.0, 0.0, actions[1].place_params().carry_clearance],
+    }
+    for name, position in expected.items():
+        assert moved[name][0].tobytes() == position.tobytes(), name
+        assert moved[name][1].tobytes() == top_down_rotation(yaw).tobytes(), name
+    # The carry and lower aim the observed block centre at the goal (the post-grasp
+    # observation's offset), in the commanded yaw; (dx, dy) is not added again.
+    names, values = record.trace.observed_objects, dict(record.trace.observations)["values"]
+    after = values[1]
+    held = after[OBJECT_OBS * names.index(TARGET) :][:3]
+    eef = after[OBJECT_OBS * len(names) + 4 :][:3]
+    goal = after[OBJECT_OBS * len(names) :][:2]
+    for name in ("carry", "lower"):
+        assert moved[name][0][:2].tobytes() == (goal - (held - eef)[:2]).tobytes()
+        assert moved[name][1].tobytes() == top_down_rotation(yaw).tobytes()
+    # The pre-action observation and the action are unchanged.
+    assert values[0].tobytes() == dict(plain.trace.observations)["values"][0].tobytes()
+    assert record.action.action_id == plain.action.action_id
+
+    # The achieved motion, within the controller's tolerances: at the end of the descend
+    # the grip site is within 5 mm of the offset grasp point, and the pregrasp reached the
+    # commanded yaw (0.05 rad); the hand moved by about the offset relative to the plain run.
+    rows, plain_rows = phase_end_rows(record), phase_end_rows(plain)
+    eef_pos = dict(record.trace.control)["eef_pos"]
+    plain_eef = dict(plain.trace.control)["eef_pos"]
+    end, plain_end = eef_pos[rows["descend"]], plain_eef[plain_rows["descend"]]
+    assert np.linalg.norm(end - grasp) < 0.005
+    assert np.linalg.norm((end - plain_end)[:2] - [p.dx, p.dy]) < 0.005
+    eef_rot = dict(record.trace.control)["eef_rot"]
+    reached = eef_rot[rows["pregrasp"]].reshape(3, 3)
+    assert abs(primitives.wrap_angle(heading(reached) - yaw)) < 0.05
+    # The grasp was off-centre but the placement compensated: the block's centre lands
+    # in the goal like the plain run's (labels as observed in this scene).
+    assert (record.outcome.y, plain.outcome.y) == (1, 1)
+    assert leaf(record, "result.placement.centre_error") < 0.005
+
+
+OBJECT_OBS = replay.OBJECT_OBSERVATION
+
+
+@pytest.fixture(scope="module")
+def solo():
+    env = make_decision_env(seed=0)
+    yield env
+    env.close()
+
+
+def wrist_boundary_decision(env, side: float):
+    """A single-block decision whose explicit candidate needs a wrist turn of side * (pi/2
+    - 0.02): the edge of execution_heading's range."""
+    obs = restore_decision(env, prepare_decision(env, scene_seed=1000))
+    x, y = obs.object(TARGET).position[:2]
+    yaw = obs.eef_yaw + side * (np.pi / 2 - 0.02)
+    poses = layout_object_poses(env.config, {TARGET: Placement(float(x), float(y), yaw)})
+    snapshot = prepare_decision(env, object_poses=poses)
+    obs = restore_decision(env, snapshot)
+    target = obs.object(TARGET)
+    turns = {
+        k: execution_heading(target.yaw + k * np.pi / 2, target.yaw, obs.eef_yaw) - obs.eef_yaw
+        for k in range(-2, 3)
+    }
+    k = min(turns, key=lambda k: abs(turns[k] - side * (np.pi / 2 - 0.02)))
+    assert abs(turns[k] - side * (np.pi / 2 - 0.02)) < 1e-6
+    heading_k = float(target.yaw + k * np.pi / 2)
+    return snapshot, obs, make_action_spec(target=TARGET, grasp=GraspAction(TARGET, heading_k))
+
+
+@pytest.mark.parametrize("side", [1.0, -1.0])
+def test_a_small_yaw_offset_at_the_wrist_wrap_never_flips_the_hand(solo, side) -> None:
+    snapshot, obs, action = wrist_boundary_decision(solo, side)
+    p = manual_perturbation(0.0, 0.0, side * 0.04)  # carries the turn past pi/2
+    record = execute_from_snapshot(solo, snapshot, action, perturbation=p)
+    o = record.outcome
+    turn = o.grasp_yaw - obs.eef_yaw
+    assert f8(o.grasp_yaw) == f8(o.nominal_grasp_yaw + p.dyaw)
+    assert side * turn > np.pi / 2 and abs(turn - side * (np.pi / 2 + 0.02)) < 1e-6
+    # The two hazards of applying the offset anywhere else: re-resolving the perturbed
+    # heading snaps back to the face normal (the offset is lost), and re-wrapping the
+    # perturbed turn into execution_heading's range turns the hand the other way round.
+    reresolved = execution_heading(
+        action.closing_heading + p.dyaw, obs.object(TARGET).yaw, obs.eef_yaw
+    )
+    assert abs(reresolved - o.nominal_grasp_yaw) < 1e-9
+    rewrapped = obs.eef_yaw + primitives.wrap_angle(turn, np.pi)
+    assert abs(abs(rewrapped - o.grasp_yaw) - np.pi) < 1e-9
+    # The arm turned the commanded way: the pregrasp ended within its 0.05 rad orientation
+    # tolerance of the commanded yaw (a flipped hand would be pi away).
+    pregrasp = next(ph for ph in o.phases if ph[0] == "pregrasp")
+    assert pregrasp[1] and pregrasp[4] < 0.05
+    reached = dict(record.trace.control)["eef_rot"][phase_end_rows(record)["pregrasp"]]
+    assert abs(primitives.wrap_angle(heading(reached.reshape(3, 3)) - o.grasp_yaw)) < 0.05
+    assert compare_replays(decode_replay(encode_replay(record)), record).approved
+
+
+def test_a_difficult_draw_is_executed_as_given_never_redrawn(
+    monkeypatch, denv, beside, actions
+) -> None:
+    p = sample_perturbation(0.01, 0.1, ("tests", "beside0", "A", "0"))
+    draws = []
+    draw = perturbation_module._draw_option_c_v1
+
+    def counting(*args):
+        draws.append(args)
+        return draw(*args)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a perturbation was sampled during execution")
+
+    monkeypatch.setattr(perturbation_module, "_draw_option_c_v1", counting)
+    monkeypatch.setattr(perturbation_module, "sample_perturbation", refuse)
+    monkeypatch.setattr(replay, "sample_perturbation", refuse)
+    first = execute_from_snapshot(denv, beside, actions[0], perturbation=p)
+    second = execute_from_snapshot(denv, beside, actions[0], perturbation=p)
+    # Candidate A's descend is blocked by the distractor (a collision and a timeout): a
+    # complete, labelled manipulation failure, not a technical one, with the draw kept.
+    assert first.status == "abort" and first.error == "" and first.outcome.y == 0
+    assert first.outcome.abort == "timeout in descend" and first.outcome.failure_stage == "grasp"
+    assert first.perturbation is p and compare_replays(first, second).approved
+    # Every draw made was a re-computation of p's own (validation), never another seed.
+    assert draws and set(draws) == {(p.sigma_xy, p.sigma_yaw, p.seed_key)}
+
+
+def forged_outcome(record, **summary):
+    """record's outcome with summary fields and their result leaves changed, rehashed."""
+    paths = {"grasp_yaw": "result.grasp.target_yaw",
+             "nominal_grasp_yaw": "result.grasp.nominal_target_yaw"}  # fmt: skip
+    leaves = dict(record.outcome.result)
+    for name, value in summary.items():
+        leaves[paths[name]] = replay.decision._encode(value)
+    result = tuple((path, leaves[path]) for path, _ in record.outcome.result)
+    return rebuild_outcome(record.outcome, result=result, **summary)
+
+
+def test_contradictory_grasp_yaws_are_rejected_even_when_rehashed(perturbed) -> None:
+    p, record = perturbed
+    o = record.outcome
+    with pytest.raises(ReplayError, match="nominal_grasp_yaw is not"):
+        rebuild(
+            record, outcome=forged_outcome(record, nominal_grasp_yaw=o.nominal_grasp_yaw + 1e-9)
+        )
+    with pytest.raises(ReplayError, match="grasp_yaw is not"):
+        rebuild(record, outcome=forged_outcome(record, grasp_yaw=o.grasp_yaw + 1e-9))
+    with pytest.raises(ReplayError, match="grasp_yaw is not"):  # both, consistently
+        rebuild(
+            record,
+            outcome=forged_outcome(
+                record, grasp_yaw=o.grasp_yaw + 0.1, nominal_grasp_yaw=o.nominal_grasp_yaw + 0.1
+            ),
+        )
+    with pytest.raises(ReplayError, match="disagrees with result"):  # the summary alone
+        rebuild_outcome(o, nominal_grasp_yaw=o.nominal_grasp_yaw + 1e-9)
+    # Another perturbation, or none, cannot be claimed for this execution's yaw ...
+    for other in (None, zero_perturbation(), manual_perturbation(p.dx, p.dy, p.dyaw + 1e-6)):
+        with pytest.raises(ReplayError, match="grasp_yaw is not"):
+            rebuild(record, perturbation=other)
+    # ... but the record does not authenticate provenance beyond its own consistency: the
+    # same offsets relabelled manual are a valid, different record (see ReplayRecord).
+    relabelled = rebuild(record, perturbation=manual_perturbation(p.dx, p.dy, p.dyaw))
+    assert relabelled.record_id != record.record_id
+    assert compare_replays(relabelled, record).verdict == "different_perturbation"
+
+
+def test_a_changed_initial_observation_is_rejected_even_when_rehashed(perturbed) -> None:
+    _, record = perturbed
+    names = record.trace.observed_objects
+    observations = dict(record.trace.observations)
+    values = observations["values"].copy()
+    # The gripper yaw the grasp was planned from. It only selects between the two
+    # equivalent wrist orientations (execution_heading), so turn it half a turn: the
+    # nominal yaw then moves by pi.
+    values[0, OBJECT_OBS * len(names) + 7] += np.pi
+    trace = rebuild_trace(
+        record.trace,
+        observations=(("position", observations["position"]), ("values", frozen(values))),
+    )
+    with pytest.raises(ReplayError, match="nominal_grasp_yaw is not"):
+        rebuild(record, trace=trace)
+    values = observations["values"].copy()
+    values[0, OBJECT_OBS * names.index(TARGET) + 3] += 1e-9  # the observed block yaw
+    trace = rebuild_trace(
+        record.trace,
+        observations=(("position", observations["position"]), ("values", frozen(values))),
+    )
+    with pytest.raises(ReplayError, match="nominal_grasp_yaw is not"):
+        rebuild(record, trace=trace)
+
+
+def test_a_tampered_perturbation_payload_is_rejected(perturbed) -> None:
+    _, record = perturbed
+    payload = encode_replay(record)
+    at = (*RECORD, "perturbation", "fields")
+    for field, value in (("dx", 0.001), ("dyaw", -0.0), ("perturbation_id", "0" * 64),
+                         ("seed_key", ["tests"]), ("law", "manual")):  # fmt: skip
+        with pytest.raises(ReplayError):
+            decode_replay(edited(payload, lambda h, f=field, v=value: set_path(h, (*at, f), v)))
+    with pytest.raises(ReplayError):  # the record's own id binds the perturbation
+        decode_replay(edited(payload, lambda h: set_path(h, (*RECORD, "perturbation"), None)))
+
+
+def test_partial_records_bind_the_perturbation(monkeypatch, denv, beside, actions, perturbed):
+    p, complete = perturbed
+    with monkeypatch.context() as patch:
+        fail_on_call(patch, primitives.OSCArm, "move_to", 3)
+        with pytest.raises(ExecutionFailed, match="injected failure") as caught:
+            execute_from_snapshot(denv, beside, actions[1], perturbation=p)
+    partial = caught.value.record
+    assert partial.status == "incomplete" and partial.outcome is None and partial.perturbation == p
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert_uninstrumented(denv)
+    decoded = decode_replay(encode_replay(partial))
+    assert decoded.perturbation == p and decoded.record_id == partial.record_id
+    with pytest.raises(ReplayError, match="record_id"):  # bound on the partial record too
+        replay.ReplayRecord(**{**replay._fields(partial), "perturbation": zero_perturbation()})
+    # incomplete takes precedence over a perturbation difference, which is still reported
+    unperturbed = execute_from_snapshot(denv, beside, actions[1])
+    comparison = compare_replays(partial, unperturbed)
+    assert comparison.verdict == "incomplete" and comparison.prerequisites == ("perturbation",)
+    assert compare_replays(partial, complete).prerequisites == ()
+    with pytest.raises(TypeError):
+        execute_from_snapshot(denv, beside, actions[1], perturbation=(0.0, 0.0, 0.0))
+
+
+# One accepted dense layout of the clutter geometry v3 probe (d8-broad-0000063): eight tall
+# distractors around the target.
+DENSE_LAYOUT = {
+    "target": (-0.0031241126454776696, -0.1609468924713407, -2.4711004802297554),
+    "distractor_0": (0.08869456871901657, 0.012207284261427087, -2.970321235965515),
+    "distractor_1": (0.11417982795875004, -0.16578564179861943, 1.7644192947138038),
+    "distractor_2": (0.14613460977388304, 0.05121193484216277, 0.01613204232548604),
+    "distractor_3": (-0.06267548665816872, -0.1083085139119436, 0.5067178630190461),
+    "distractor_4": (0.1321946365611339, -0.05059535443403951, -1.722106493497687),
+    "distractor_5": (0.2116251663033778, 0.07208719343897932, 1.714656068584108),
+    "distractor_6": (0.19496648681053225, -0.12770283574595762, -2.081636585402787),
+    "distractor_7": (0.2098171164533244, 0.1391347870342586, 2.3526419599811597),
+}
+
+
+def test_a_dense_perturbed_execution_round_trips() -> None:
+    config = TabletopConfig(
+        blocks=(BlockSpec("target"),)
+        + tuple(dataclasses.replace(DISTRACTOR_TALL, name=f"distractor_{i}") for i in range(8))
+    )
+    poses = layout_object_poses(config, {n: Placement(*v) for n, v in DENSE_LAYOUT.items()})
+    env = make_decision_env(config, seed=0, initial_object_poses=poses)
+    try:
+        snapshot = prepare_decision(env, object_poses=poses)
+        obs = restore_decision(env, snapshot)
+        grasp = legacy_equivalent(grasp_candidates(obs.object(TARGET)), obs.eef_yaw)
+        action = make_action_spec(target=TARGET, grasp=grasp)
+        p = sample_perturbation(0.005, 0.05, ("tests", "dense", "0"))
+        record = execute_from_snapshot(env, snapshot, action, perturbation=p)
+    finally:
+        env.close()
+    assert dict(record.trace.control)["qpos"].shape[1] == 72  # 9 + 7 * 9
+    assert record.status in ("success", "failure", "abort") and record.perturbation == p
+    decoded = decode_replay(encode_replay(record))
+    assert compare_replays(decoded, record).approved and decoded.record_id == record.record_id
+
+
+@pytest.mark.parametrize("offset", [0.012, 0.015])
+def test_held_radius_diagnostic_for_tangential_off_centre_grasps(solo, offset) -> None:
+    """Bounded diagnostic of the 2 cm held criterion with an off-centre grasp across the
+    closing axis, unobstructed. It checks that the labels follow the declared criteria and
+    reports what happened; it does not assume the grasp succeeds or the block drops."""
+    snapshot = prepare_decision(solo, scene_seed=1000)
+    obs = restore_decision(solo, snapshot)
+    grasp = legacy_equivalent(grasp_candidates(obs.object(TARGET)), obs.eef_yaw)
+    action = make_action_spec(target=TARGET, grasp=grasp)
+    nominal = execution_heading(grasp.closing_heading, obs.object(TARGET).yaw, obs.eef_yaw)
+    across = np.array([-np.sin(nominal), np.cos(nominal)])  # along the finger pads
+    p = manual_perturbation(*(offset * across), 0.0)
+    record = execute_from_snapshot(solo, snapshot, action, perturbation=p)
+    o = record.outcome
+    assert f8(o.nominal_grasp_yaw) == f8(nominal) and abs(np.hypot(p.dx, p.dy) - offset) < 1e-15
+
+    control = dict(record.trace.control)
+    rows = phase_end_rows(record)
+    height = leaf(record, "result.grasp.grasp_height")
+    centre = control["qpos"][:, replay.ROBOT_QPOS : replay.ROBOT_QPOS + 3]  # the target's
+    distance = np.linalg.norm(centre + [0.0, 0.0, height] - control["eef_pos"], axis=1)
+    # pick_and_place's drop check: the control steps of the carry and the lower.
+    starts = {name: rows[name] - steps for name, _, steps, _, _ in o.phases}
+    carried = np.concatenate(
+        [np.arange(starts[n] + 1, rows[n] + 1) for n in ("carry", "lower") if n in rows]
+        or [np.zeros(0, int)]
+    )
+    grasp_end = rows["hold"] if "hold" in rows else rows[o.phases[-2][0]]
+
+    def mm(value):
+        return None if value is None else round(1000 * float(value), 2)
+
+    found = {
+        "offset_mm": mm(offset),
+        "grasp_success": leaf(record, "result.grasp.success"),
+        "lift_height_mm": mm(centre[grasp_end, 2] - centre[0, 2]),
+        "finger_gap_mm": mm(leaf(record, "result.grasp.finger_gap")),
+        "grasp_point_distance_at_close_mm": mm(distance[rows["close"]])
+        if "close" in rows
+        else None,
+        "grasp_point_distance_after_grasp_mm": mm(distance[grasp_end]),
+        "max_grasp_point_distance_carried_mm": mm(distance[carried].max())
+        if carried.size
+        else None,
+        "held_radius_mm": mm(pick_place.HELD_RADIUS),
+        "dropped": o.dropped,
+        "drop_phase": o.drop_phase,
+        "target_placed": o.success,
+        "y": o.y,
+        "failure_stage": o.failure_stage,
+        "failure_reason": o.failure_reason,
+        "flags": [name for name, _ in o.flags],
+    }
+    print("HELD_RADIUS diagnostic:", found)
+    # The labels follow the declared criteria, whatever happened physically.
+    if not found["grasp_success"]:
+        assert o.y == 0 and o.failure_stage == "grasp"
+    elif carried.size:
+        assert o.dropped == bool(distance[carried].max() >= pick_place.HELD_RADIUS)
+    assert compare_replays(decode_replay(encode_replay(record)), record).approved

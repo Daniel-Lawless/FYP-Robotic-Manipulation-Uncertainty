@@ -23,6 +23,7 @@ from robot_uncertainty.sim.outcome import (  # noqa: F401 (re-exported)
     object_outcome,
     outcome,
 )
+from robot_uncertainty.sim.perturbation import ExecutionPerturbation
 from robot_uncertainty.sim.primitives import (
     GRIPPER_CLOSED,
     GRIPPER_OPEN,
@@ -39,7 +40,10 @@ from robot_uncertainty.sim.tabletop import TabletopEnv, grasp_block_from_above
 # primitives.PALM_DEPTH, and checked by tests/sim/test_pick_place.py.
 FINGERTIP_DEPTH = 0.0092
 # A block is held while its grasp point stays this close to the grip site (the same
-# criterion as top_grasp's success check).
+# criterion as top_grasp's success check). It is a declared criterion, not a physical
+# one: with an off-centre grasp (an Option C perturbation, see pick_and_place) the grasp
+# point starts away from the grip site by up to the planar offset, so a block can be
+# lifted and carried firmly yet fail the grasp check or count as dropped.
 HELD_RADIUS = 0.02
 
 # Roles that are fixed parts of the scene (ContactEvent.kind "environment").
@@ -559,6 +563,7 @@ def pick_and_place(
     tolerances: PlacementTolerances | None = None,
     action: GraspAction | None = None,
     thresholds: OutcomeThresholds | None = None,
+    perturbation: ExecutionPerturbation | None = None,
 ) -> PickPlaceResult:
     """Grasp a block from above, carry it to the goal, set it down, let go and retract.
 
@@ -579,12 +584,32 @@ def pick_and_place(
     start of the call to the end of the settle phase for the scene outcome
     (PickPlaceResult.objects and label).
 
+    perturbation, if given (Option C), offsets the commanded grasp once, inside
+    primitives.top_grasp (see there); it is not applied again afterwards. The carry and
+    lower are planned, as always, from the block's observed position in the grip after
+    the grasp (offset = held position - grip site), so an off-centre grasp is compensated
+    there and the block's centre, not the grip site, is aimed at the goal; their
+    orientation is the commanded grasp yaw (grasp.target_yaw), the perturbed one. Its
+    consequences are judged like any other attempt's: a grasp check or drop check that
+    fails only by the HELD_RADIUS criterion (a declared-criterion failure), a physical
+    miss or drop, and a manipulation failure are all labelled outcomes with y = 0;
+    an exception or an incomplete trace is a technical failure and is never labelled
+    (replay.execute_from_snapshot).
+
     Raises ValueError, before anything moves, if the start is invalid: any problem from
     env.check_initial_state(), or a block with no resting face (see
     outcome.initial_resting_face). The check only reads the state; settle first.
+    TypeError or ValueError, also before anything moves, for a perturbation that is not a
+    valid ExecutionPerturbation.
     """
     if action is not None and action.object != name:
         raise ValueError(f"action is for {action.object!r}, not {name!r}")
+    if perturbation is not None:
+        if type(perturbation) is not ExecutionPerturbation:
+            raise TypeError(
+                f"perturbation must be an ExecutionPerturbation, not {type(perturbation).__name__}"
+            )
+        perturbation.validate()
     params = params or PlaceParams()
     start_wall, start_sim = time.perf_counter(), env.sim.data.time
     problems = env.check_initial_state()
@@ -596,6 +621,8 @@ def pick_and_place(
         initial_resting_face(record, table, thresholds, tolerances)
     # Without an action, the M1.2 call exactly (closing_heading is not even passed).
     explicit = {} if action is None else {"closing_heading": action.closing_heading}
+    if perturbation is not None:  # likewise, unperturbed calls do not pass it
+        explicit["perturbation"] = perturbation
     with StepMonitor(env, name) as monitor:
         grasp = grasp_block_from_above(env, name, lift_height=params.carry_clearance, **explicit)
         phases = list(grasp.phases)

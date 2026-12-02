@@ -21,7 +21,7 @@ import numpy as np
 
 import robot_uncertainty
 from robot_uncertainty.sim import decision
-from robot_uncertainty.sim.actions import GraspAction
+from robot_uncertainty.sim.actions import GraspAction, execution_heading
 from robot_uncertainty.sim.decision import (
     ARM_STATE,
     CONTACT_ID_FIELDS,
@@ -36,7 +36,18 @@ from robot_uncertainty.sim.decision import (
     restore_decision,
 )
 from robot_uncertainty.sim.outcome import FLAGS, STAGES, OutcomeThresholds, PlacementTolerances
+from robot_uncertainty.sim.perturbation import (  # noqa: F401 (re-exported)
+    OPTION_C_TRUNCATION_SIGMA,
+    PERTURBATION_LAWS,
+    PERTURBATION_VERSION,
+    ExecutionPerturbation,
+    manual_perturbation,
+    sample_perturbation,
+    zero_perturbation,
+)
 from robot_uncertainty.sim.pick_place import PickPlaceResult, PlaceParams, pick_and_place
+from robot_uncertainty.sim.primitives import aligned_grasp_yaw
+from robot_uncertainty.sim.scene import cross_section_symmetry
 from robot_uncertainty.sim.tabletop import TabletopEnv
 
 # Same-decision action replay (R4): execute one pick-and-place action from a verified R3
@@ -58,17 +69,27 @@ from robot_uncertainty.sim.tabletop import TabletopEnv
 # is right, or anything stochastic. Replay is independent of earlier executions and order
 # because every execution starts from restore_decision, which rebuilds and verifies the
 # state; tests/sim/test_replay.py checks this directly.
+#
+# An execution may carry an Option C perturbation of the commanded grasp (the perturbation
+# module): (snapshot, action, perturbation) then determine the execution, the record binds
+# the perturbation by its id, and replay of the same triple is again exact. Without one
+# (perturbation None) the execution is the unperturbed one, bit for bit.
 
 ACTION_VERSION = 1
 EVALUATION_VERSION = 1
 TRACE_VERSION = 1
-OUTCOME_VERSION = 1  # the projection of PickPlaceResult (ReplayOutcome)
+# 2: nominal_grasp_yaw (GraspResult.nominal_target_yaw, a new result leaf).
+OUTCOME_VERSION = 2  # the projection of PickPlaceResult (ReplayOutcome)
 IDENTITY_VERSION = 1
-RECORD_VERSION = 2  # 2: the record carries its R3 snapshot (see ReplayRecord)
+# 2: the record carries its R3 snapshot (see ReplayRecord); 3: and its perturbation.
+RECORD_VERSION = 3
 # Hand-maintained names for the behaviour executed and judged, bumped on a deliberate change
 # of it. They label a behaviour for people; the source manifest is the mechanical check.
-PRIMITIVE_VERSION = 1  # pick_and_place / top_grasp / withdraw: the abort-termination behaviour
-OUTCOME_RULES_VERSION = 1  # outcome.outcome and object_outcome as of the abort-termination data
+# primitive 2: top_grasp takes an optional perturbation of the commanded grasp (unperturbed
+# executions are unchanged). outcome_rules 2: tilted and leaning blocks fail the scene, and
+# leaning is judged on the final geometry whatever the block's speed (outcome.FLAGS).
+PRIMITIVE_VERSION = 2
+OUTCOME_RULES_VERSION = 2
 SEMANTIC_VERSIONS = (
     ("action", ACTION_VERSION),
     ("evaluation", EVALUATION_VERSION),
@@ -77,7 +98,14 @@ SEMANTIC_VERSIONS = (
     ("record", RECORD_VERSION),
     ("primitive", PRIMITIVE_VERSION),
     ("outcome_rules", OUTCOME_RULES_VERSION),
+    ("perturbation", PERTURBATION_VERSION),
 )
+# Historical records. This decoder refuses records of earlier versions (record versions 1
+# and 2, whose identities also name earlier semantic versions) rather than reinterpret
+# them under the current label rules. Audit one with the implementation that wrote it: the
+# identity's git_commit (and its source manifest) with the pinned runtime. An independent
+# replay matches the original in record_id and in every compared part, not necessarily in
+# its raw encoded bytes, which carry wall-clock metadata.
 
 GRASP_MODES = ("explicit_heading", "legacy_alignment")
 PLACEMENT_MODES = ("goal_centre", "explicit_xy")
@@ -286,6 +314,11 @@ def make_action_spec(
     return ReplayAction(**fields, action_id=_content_id("action", fields))
 
 
+# evaluation_id identifies the evaluation's parameter schema and values only. What the
+# parameters mean, the label rules themselves (outcome.FLAGS, object_outcome), is code: the
+# complete label semantics of a record are (evaluation_id, identity.implementation_id),
+# with OUTCOME_RULES_VERSION in the identity's semantic versions naming the rule set.
+#
 # Evaluation parameters move nothing: in pick_and_place they are read at the start, by
 # outcome.initial_resting_face (which refuses a start with a block on no resting face,
 # before any command), and after the settle phase (assess_placement, object_outcome,
@@ -1319,7 +1352,10 @@ class ReplayOutcome:
     settle_gripper: float
     control_steps: int
     sim_time: float
-    grasp_yaw: float  # the gripper yaw the grasp executed (GraspResult.target_yaw)
+    grasp_yaw: float  # the gripper yaw the grasp commanded (GraspResult.target_yaw)
+    # The gripper yaw resolved from the observation before any perturbation
+    # (GraspResult.nominal_target_yaw); grasp_yaw when there is none.
+    nominal_grasp_yaw: float
     resolved_place_at: tuple[float, float] | None  # the destination the carry aimed at
     result: tuple[tuple[str, bytes], ...]  # every deterministic leaf of the PickPlaceResult
     outcome_id: str
@@ -1404,8 +1440,9 @@ class ReplayOutcome:
         for name in ("scene_problems", "readiness_problems"):
             value = getattr(self, name)
             _require(type(value) is tuple and all(type(v) is str for v in value), name)
-        for name in ("settle_gripper", "sim_time", "grasp_yaw"):
+        for name in ("settle_gripper", "sim_time", "grasp_yaw", "nominal_grasp_yaw"):
             _require(type(getattr(self, name)) is float, f"{name} must be a float")
+        _require(math.isfinite(self.nominal_grasp_yaw), "nominal_grasp_yaw must be finite")
         xy = self.resolved_place_at
         _require(
             xy is None
@@ -1454,6 +1491,7 @@ def _summary_leaves(outcome: ReplayOutcome) -> list[tuple[str, object]]:
         ("result.control_steps", o.control_steps),
         ("result.sim_time", o.sim_time),
         ("result.grasp.target_yaw", o.grasp_yaw),
+        ("result.grasp.nominal_target_yaw", o.nominal_grasp_yaw),
         ("result.label.flags#keys", [repr(name) for name, _ in o.flags]),
     ]
     for name, values in o.flags:
@@ -1479,6 +1517,28 @@ def _resolved_destination(phases, trace: ExecutionTrace, action: ReplayAction):
         raise RuntimeError("the post-grasp observation was not recorded")
     goal = observations[1][OBJECT_OBSERVATION * len(trace.observed_objects) :][:2]
     return (float(goal[0]), float(goal[1]))
+
+
+def _expected_grasp_yaws(
+    action: ReplayAction, trace: ExecutionTrace, perturbation: ExecutionPerturbation | None
+) -> tuple[float, float]:
+    """(nominal, commanded) gripper yaw of the grasp, as primitives.top_grasp resolves them
+    from the observation it planned from (tabletop.grasp_block_from_above: the first one
+    recorded), the action and the perturbation, with the same arithmetic."""
+    observations = dict(trace.observations)["values"]
+    if len(observations) < 1:
+        raise RuntimeError("the grasp's observation was not recorded")
+    names, first = trace.observed_objects, observations[0]
+    at = OBJECT_OBSERVATION * names.index(action.target)
+    yaw, size = float(first[at + 3]), first[at + 4 : at + 7]
+    eef_yaw = float(first[OBJECT_OBSERVATION * len(names) + 7])  # after goal 3, radius, eef 3
+    if action.grasp_mode == "explicit_heading":
+        nominal = execution_heading(action.closing_heading, yaw, eef_yaw)
+    else:
+        nominal = aligned_grasp_yaw(yaw, eef_yaw, cross_section_symmetry(size))
+    if perturbation is None or perturbation.dyaw == 0.0:
+        return nominal, nominal
+    return nominal, nominal + perturbation.dyaw
 
 
 def _new_outcome(**fields) -> ReplayOutcome:
@@ -1518,6 +1578,7 @@ def _outcome_record(
         control_steps=int(result.control_steps),
         sim_time=float(result.sim_time),
         grasp_yaw=float(result.grasp.target_yaw),
+        nominal_grasp_yaw=float(result.grasp.nominal_target_yaw),
         resolved_place_at=resolved,
         result=tuple(_result_leaves(result)),
     )
@@ -1541,7 +1602,13 @@ class ReplayRecord:
     bit for bit. So a record cannot keep a decision's ids while presenting a trace of other
     objects or another starting state. What this does not do: authenticate a record whose
     snapshot, trace and ids were all replaced together and rehashed; that needs a trusted
-    reference outside the record (the snapshot the experiment itself recorded)."""
+    reference outside the record (the snapshot the experiment itself recorded).
+
+    perturbation is the Option C perturbation the execution applied, or None (none at all;
+    the zero perturbation is a different, recorded choice with the same behaviour). It is
+    bound by its id into record_id, on incomplete records too, and a complete record's
+    grasp yaws must be the ones the action, the first recorded observation and the
+    perturbation give (nominal_grasp_yaw and grasp_yaw, bit for bit)."""
 
     version: int
     status: str
@@ -1551,6 +1618,7 @@ class ReplayRecord:
     snapshot: bytes  # encode_snapshot of the decision (R3's canonical JSON)
     action: ReplayAction
     evaluation: ReplayEvaluation
+    perturbation: ExecutionPerturbation | None
     identity: ExecutionIdentity
     trace: ExecutionTrace
     outcome: ReplayOutcome | None
@@ -1575,6 +1643,15 @@ class ReplayRecord:
         ):
             _require(type(getattr(self, name)) is cls, f"{name} must be a {cls.__name__}")
             getattr(self, name).validate()
+        _require(
+            self.perturbation is None or type(self.perturbation) is ExecutionPerturbation,
+            "perturbation must be None or an ExecutionPerturbation",
+        )
+        if self.perturbation is not None:
+            try:
+                self.perturbation.validate()
+            except ValueError as error:
+                raise ReplayError(f"invalid perturbation: {error}") from error
         _require(
             self.identity.compatibility_id == self.compatibility_id,
             "the identity is for another environment",
@@ -1629,6 +1706,20 @@ class ReplayRecord:
                 decision._encode(destination) == decision._encode(self.outcome.resolved_place_at),
                 "resolved_place_at disagrees with the action and the observations",
             )
+            try:
+                nominal, commanded = _expected_grasp_yaws(
+                    self.action, self.trace, self.perturbation
+                )
+            except (RuntimeError, ValueError) as error:
+                raise ReplayError(str(error)) from error
+            _require(
+                decision._encode(self.outcome.nominal_grasp_yaw) == decision._encode(nominal),
+                "nominal_grasp_yaw is not the action's grasp on the recorded observation",
+            )
+            _require(
+                decision._encode(self.outcome.grasp_yaw) == decision._encode(commanded),
+                "grasp_yaw is not the nominal grasp yaw with the perturbation's dyaw",
+            )
             row0 = dict(self.trace.control)
             _require(len(row0["time"]) >= 1, "the trace has no starting boundary")
         _require(self.record_id == _record_id(_fields(self, "record_id")), "record_id mismatch")
@@ -1682,6 +1773,7 @@ def _record_id(fields: Mapping) -> str:
             hashlib.sha256(fields["snapshot"]).hexdigest(),
             fields["action"].action_id,
             fields["evaluation"].evaluation_id,
+            None if fields["perturbation"] is None else fields["perturbation"].perturbation_id,
             fields["identity"].identity_id,
             fields["trace"].trace_id,
             None if outcome is None else outcome.outcome_id,
@@ -1717,9 +1809,14 @@ def execute_from_snapshot(
     snapshot: DecisionSnapshot,
     action: ReplayAction,
     evaluation: ReplayEvaluation | None = None,
+    perturbation: ExecutionPerturbation | None = None,
 ) -> ReplayRecord:
     """Restore snapshot in env, verify it, execute action under the passive trace and
     return the complete record.
+
+    perturbation, if given, is the Option C perturbation of the commanded grasp (see
+    pick_place.pick_and_place); it is bound into the record, complete or incomplete. It is
+    applied as given: never redrawn, whatever the execution's difficulty or outcome.
 
     Before anything changes: TypeError or ReplayError for bad arguments (the action must be
     for snapshot.target), R3's SnapshotError and IncompatibleEnvironment. Then R3's
@@ -1739,8 +1836,17 @@ def execute_from_snapshot(
     evaluation = make_evaluation() if evaluation is None else evaluation
     if type(evaluation) is not ReplayEvaluation:
         raise TypeError(f"expected a ReplayEvaluation, not {type(evaluation).__name__}")
+    if perturbation is not None and type(perturbation) is not ExecutionPerturbation:
+        raise TypeError(
+            f"expected an ExecutionPerturbation or None, not {type(perturbation).__name__}"
+        )
     action.validate()
     evaluation.validate()
+    if perturbation is not None:
+        try:
+            perturbation.validate()
+        except ValueError as error:
+            raise ReplayError(f"invalid perturbation: {error}") from error
     encoded_snapshot = decision.encode_snapshot(snapshot)  # validates it; carried by the record
     if action.target != snapshot.target:
         raise ReplayError(
@@ -1771,6 +1877,7 @@ def execute_from_snapshot(
             tolerances=evaluation.placement_tolerances(),
             action=action.grasp_action(),
             thresholds=evaluation.outcome_thresholds(),
+            perturbation=perturbation,
         )
     except Exception as error:
         failure = error
@@ -1793,6 +1900,7 @@ def execute_from_snapshot(
                 compatibility_id=snapshot.compatibility_id,
                 action=action,
                 evaluation=evaluation,
+                perturbation=perturbation,
                 identity=identity,
                 trace=trace,
                 outcome=None,
@@ -1879,6 +1987,7 @@ def execute_from_snapshot(
             compatibility_id=snapshot.compatibility_id,
             action=action,
             evaluation=evaluation,
+            perturbation=perturbation,
             identity=identity,
             trace=trace,
             outcome=outcome,
@@ -1901,6 +2010,7 @@ VERDICTS = (
     "incomplete",  # a record has no outcome or an incomplete trace
     "different_decision",  # snapshot, starting state or environment
     "different_action",
+    "different_perturbation",  # None, the zero perturbation and other offsets all differ
     "different_evaluation",
     "different_implementation",
     "trace_mismatch",  # commands, control rows, substeps, contacts, observations or phases
@@ -1912,7 +2022,8 @@ TRACE_CATEGORIES = ("commands", "control", "substeps", "contacts", "observations
 @dataclass(frozen=True, slots=True)
 class ReplayComparison:
     """verdict is the first of: incomplete, the prerequisites (decision, action,
-    evaluation, implementation; all that differ are in prerequisites), trace_mismatch,
+    perturbation, evaluation, implementation; all that differ are in prerequisites; the
+    perturbations are compared by id, None being its own value), trace_mismatch,
     outcome_mismatch, identical. The divergence fields describe the earliest difference in
     execution order, whatever the verdict (also when prerequisites differ, as a
     diagnostic): its category, control step (from 1; 0 is the restored state), substep
@@ -2055,6 +2166,11 @@ def compare_replays(left: ReplayRecord, right: ReplayRecord) -> ReplayComparison
         prerequisites.append("decision")
     if left.action.action_id != right.action.action_id:
         prerequisites.append("action")
+    perturbations = [
+        None if r.perturbation is None else r.perturbation.perturbation_id for r in (left, right)
+    ]
+    if perturbations[0] != perturbations[1]:
+        prerequisites.append("perturbation")
     if left.evaluation.evaluation_id != right.evaluation.evaluation_id:
         prerequisites.append("evaluation")
     if left.identity.implementation_id != right.identity.implementation_id:
@@ -2112,6 +2228,7 @@ _RECORD_TYPES = {
     for cls in (
         ReplayAction,
         ReplayEvaluation,
+        ExecutionPerturbation,
         ExecutionIdentity,
         ExecutionTrace,
         ReplayOutcome,

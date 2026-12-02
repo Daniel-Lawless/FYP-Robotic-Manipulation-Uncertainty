@@ -25,8 +25,16 @@ FLAGS = {
     "displaced": "scene",
     "toppled": "scene",
     "knocked_off": "scene",
-    "tilted": "",
-    "leaning": "",
+    # A block left tilted (not toppled) or leaning on anything but the table fails the
+    # scene: outcome-rules version 2 (replay.OUTCOME_RULES_VERSION). Under version 1 both
+    # were diagnostics, so a block leaning on a neighbour with its centre moved under
+    # disturbance_threshold (pivoting about a bottom edge keeps a 5 x 5 x 11 cm block's
+    # centre within 30 mm up to about 29 degrees) could coexist with y = 1.
+    "tilted": "scene",
+    "leaning": "scene",
+    # Diagnostics only: no flat face without a neighbour holding the block up (a block
+    # still moving after settling, or held by the robot), still moving, or the centre of
+    # mass past the base. Each is either decided by another flag or not a disturbance.
     "unresolved_pose": "",
     "unsettled": "",
     "com_outside_base": "",
@@ -129,7 +137,7 @@ class OutcomeThresholds:
 #   block's pose after every 20 Hz control step (a peak between control steps is not
 #   seen);
 # - object_outcome turns them into an ObjectOutcome: displacement, tilt, resting faces and
-#   the toppled / tilted / leaning / unresolved / unsettled / COM diagnostics;
+#   the toppled / tilted / leaning labels and the unresolved / unsettled / COM diagnostics;
 # - outcome labels the whole attempt from an OutcomeEvidence: the binary outcome Y, the
 #   earliest failure stage and non-exclusive flags.
 @dataclass(frozen=True)
@@ -227,22 +235,17 @@ def is_at_rest(record: ObjectRecord, tolerances: PlacementTolerances) -> bool:
     )
 
 
-def resting_face(
+def _flat_face(
     record: ObjectRecord,
     table: TableSurface,
-    thresholds: OutcomeThresholds | None = None,
-    tolerances: PlacementTolerances | None = None,
+    thresholds: OutcomeThresholds,
+    tolerances: PlacementTolerances,
 ) -> str | None:
-    """The face a block rests flat on, as a signed body axis ("-z" is the bottom face of
-    a block standing as built), or None.
-
-    A face counts only if its outward normal is within face_flat_tilt of straight down,
-    all four of its corners are within max_support_gap of the table top, the block
-    touches the table and the block is at rest.
-    """
-    thresholds = thresholds or OutcomeThresholds()
-    tolerances = tolerances or PlacementTolerances()
-    if "table" not in record.contacts or not is_at_rest(record, tolerances):
+    """The face a block lies flat on the table with, by geometry and table contact alone
+    (whatever its speed), as a signed body axis, or None: the block touches the table and
+    some face has its outward normal within face_flat_tilt of straight down and all four
+    corners within max_support_gap of the table top."""
+    if "table" not in record.contacts:
         return None
     rot = quat_to_matrix(record.quaternion)
     for axis in range(3):
@@ -253,6 +256,26 @@ def resting_face(
             if np.all(np.abs(corners[:, 2] - table.height) <= tolerances.max_support_gap):
                 return ("+" if sign > 0 else "-") + "xyz"[axis]
     return None
+
+
+def resting_face(
+    record: ObjectRecord,
+    table: TableSurface,
+    thresholds: OutcomeThresholds | None = None,
+    tolerances: PlacementTolerances | None = None,
+) -> str | None:
+    """The face a block rests flat on, as a signed body axis ("-z" is the bottom face of
+    a block standing as built), or None.
+
+    A face counts only if the block is at rest and lies flat on it (_flat_face: its
+    outward normal is within face_flat_tilt of straight down, all four of its corners are
+    within max_support_gap of the table top, and the block touches the table).
+    """
+    thresholds = thresholds or OutcomeThresholds()
+    tolerances = tolerances or PlacementTolerances()
+    if not is_at_rest(record, tolerances):
+        return None
+    return _flat_face(record, table, thresholds, tolerances)
 
 
 def initial_resting_face(
@@ -320,9 +343,13 @@ def is_off_table(record: ObjectRecord, table: TableSurface) -> bool:
 
 
 # Toppling is a final-state classification, not a tilt threshold: a block has toppled
-# when it ends resting flat on a different face from the one it started on. Tilt and
-# centre-of-mass measures are diagnostics only. The definitions are provisional
-# additions to proposal Section 3.1, documented in data/validation/README.md.
+# when it ends resting flat on a different face from the one it started on. A block that
+# has not toppled is tilted when its original vertical axis ends more than
+# significant_tilt from world vertical, and leaning when it ends lying flat on no face
+# (_flat_face, whatever its speed) while touching something other than the table or
+# floor; both fail the scene (FLAGS). The centre-of-mass measure is a diagnostic only. The
+# definitions are provisional additions to proposal Section 3.1, documented in
+# data/validation/README.md.
 def object_outcome(
     start: ObjectRecord,
     final: ObjectRecord,
@@ -366,8 +393,11 @@ def object_outcome(
     if len(quats) > 2:  # the recorded poses between the start and the final record
         tilt_max = max(tilt_max, float(quaternion_tilts(quats[1], axis, sign).max()))
     face_final = resting_face(final, table, thresholds, tolerances)
+    flat_final = _flat_face(final, table, thresholds, tolerances)
     toppled = face_final is not None and face_final != face_start
-    leaning = face_final is None and bool(set(final.contacts) - NOT_SUPPORTS)
+    # Leaning is geometric: a block lying flat on the table that is still moving while it
+    # touches a neighbour is unsettled (and unresolved), not leaning.
+    leaning = flat_final is None and bool(set(final.contacts) - NOT_SUPPORTS)
     at_rest = is_at_rest(final, tolerances)
     size = np.asarray(start.size, dtype=float)
     symmetry = np.pi / 2 if np.isclose(size[0], size[1]) else np.pi
@@ -434,9 +464,11 @@ class OutcomeEvidence:
 
 @dataclass(frozen=True)
 class OutcomeLabel:
-    """y = 1 for a successful attempt with an undisturbed scene; failure_stage is the
-    earliest stage that failed ("" on success). flags maps each raised flag (see FLAGS)
-    to what raised it: object names, or "pair@phase" for contact flags.
+    """y = 1 for a successful attempt with an undisturbed scene, by the declared
+    finite-horizon criteria of outcome (not a guarantee of indefinite stability);
+    failure_stage is the earliest stage that failed ("" on success). flags maps each
+    raised flag (see FLAGS) to what raised it: object names, or "pair@phase" for contact
+    flags.
     """
 
     y: int
@@ -466,8 +498,14 @@ def outcome(evidence: OutcomeEvidence, thresholds: OutcomeThresholds | None = No
     y = 1 needs: a verified grasp with the gripper not empty, no grasp or transport
     timeout, no drop, the target released and the retract completed, the target validly
     placed (pick_and_place's checks), no block off the table, no non-target block whose
-    maximum planar displacement exceeds disturbance_threshold, and no toppled block.
-    Contact and diagnostic flags are recorded but do not decide y. recovery_timeout
+    maximum planar displacement exceeds disturbance_threshold, and no block toppled,
+    tilted or leaning (see object_outcome). Contact flags and the diagnostics
+    (unresolved_pose, unsettled, com_outside_base) are recorded but do not decide y.
+
+    y = 1 certifies these declared criteria on the records taken, over the finite horizon
+    ending after the settle phase; it does not guarantee that every block would stay as
+    it is indefinitely (a block still moving slowly at the end, within the at-rest
+    tolerances, or in a marginal equilibrium is not followed further). recovery_timeout
     (a recovery phase such as withdraw that timed out) is a diagnostic too: the grasp
     timeout that started the recovery already decides the outcome and keeps the
     earliest failure stage. The tilt and face thresholds act through object_outcome,

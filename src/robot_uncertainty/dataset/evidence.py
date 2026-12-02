@@ -80,9 +80,26 @@ FLAG_ORDER = tuple(FLAGS)
 EMPTY_GRIP = "grasp failed: the gripper closed on nothing"
 
 
+def require_unperturbed(record: replay.ReplayRecord) -> None:
+    """Datasets hold deterministic executions only: a record with any perturbation
+    (record.perturbation not None, whatever its law or offsets, explicit zero included) is
+    refused. The producer executes with none; this refuses one that enters otherwise.
+    Stochastic executions are not dataset evidence (Stage A uses R4 directly)."""
+    if record.perturbation is not None:
+        raise IntegrityError(
+            f"record {record.record_id}: a perturbed execution (perturbation "
+            f"{getattr(record.perturbation, 'perturbation_id', None)}) is not deterministic "
+            "dataset evidence; stochastic executions are unsupported"
+        )
+
+
 def record_summary(record: replay.ReplayRecord) -> dict:
     """The one extraction of a complete or incomplete R4 record into outcome fields
-    (schema 5.4); the producer stores it and the checks compare retained records with it."""
+    (schema 5.4); the producer stores it and the checks compare retained records with it.
+    Every record entering a dataset passes here (the producer's outcome fields and codec
+    check, the validator's record_problems), so it is where require_unperturbed refuses a
+    perturbed execution."""
+    require_unperturbed(record)
     o = record.outcome
     return {
         "record_id": record.record_id,

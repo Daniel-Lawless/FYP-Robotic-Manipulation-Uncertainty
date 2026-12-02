@@ -12,6 +12,7 @@ from robot_uncertainty.sim.outcome import (
     PlacementCheck,
     PlacementTolerances,
     TableSurface,
+    _flat_face,
     com_outside_base,
     object_outcome,
     outcome,
@@ -135,6 +136,24 @@ def test_face_needs_table_contact_and_rest() -> None:
     assert resting_face(upright(contacts=("target",)), TABLE) is None
     assert resting_face(upright(linear_speed=0.01), TABLE) is None
     assert resting_face(upright(angular_speed=0.1), TABLE) is None
+
+
+def test_flat_face_is_resting_face_without_the_speed_check() -> None:
+    t, p = OutcomeThresholds(), PlacementTolerances()
+    moving = upright(linear_speed=0.01, angular_speed=0.1)
+    assert _flat_face(moving, TABLE, t, p) == "-z" and resting_face(moving, TABLE) is None
+    assert _flat_face(on_side(upright(), angular_speed=0.5), TABLE, t, p) == "-y"
+    for record_ in (
+        upright(),
+        upright(contacts=()),
+        upright(contacts=("target",)),
+        on_side(upright()),
+        upside_down(upright()),
+        pivoted(upright(), (0.125, 0.0), (0, 1, 0), 0.5 * DEG),
+        pivoted(upright(), (0.125, 0.025), (-1, 1, 0), 3 * DEG),
+        pivoted(upright(), (0.125, 0.0), (0, 1, 0), 10 * DEG),
+    ):  # at rest, the two agree exactly
+        assert resting_face(record_, TABLE) == _flat_face(record_, TABLE, t, p)
 
 
 # --- centre of mass over the base ----------------------------------------------------
@@ -472,16 +491,98 @@ def test_knocked_off_fails_the_scene() -> None:
     assert label.failure_stage == "scene" and "knocked_off" in label.flags
 
 
-def test_diagnostic_flags_do_not_fail() -> None:
-    start = DISTRACTOR_START
-    lean = pivoted(start, (0.175, -0.05), (0, 1, 0), 27 * DEG, contacts=("table", "target"))
-    label = outcome(evidence(distractor_final=lean))
-    assert label.y == 1
-    assert {"tilted", "leaning", "com_outside_base"} <= set(label.flags)
-    unsettled = replace(start, linear_speed=0.02)
-    label = outcome(evidence(distractor_final=unsettled))
-    assert label.y == 1 and label.flags["unsettled"] == ("distractor",)
-    assert "unresolved_pose" in label.flags
+# Outcome rules 2: tilted and leaning fail the scene; the rest stay diagnostics.
+def test_flag_stages_of_the_pose_flags() -> None:
+    assert (FLAGS["tilted"], FLAGS["leaning"]) == ("scene", "scene")
+    assert FLAGS["unresolved_pose"] == FLAGS["unsettled"] == FLAGS["com_outside_base"] == ""
+
+
+def lean_on_edge(start: ObjectRecord, angle: float, contacts) -> ObjectRecord:
+    """start pivoted by angle about its bottom edge at +x (a tall block's centre moves
+    (w/2)(1 - cos a) + (h/2) sin a in the plane: 20.3 mm at 20 deg)."""
+    edge = (start.position[0] + start.size[0] / 2, start.position[1])
+    return pivoted(start, edge, (0, 1, 0), angle, contacts=contacts)
+
+
+def test_a_supported_lean_under_the_disturbance_threshold_fails_the_scene() -> None:
+    # The version 1 loophole: displaced (30 mm) is not raised, toppled needs a new face.
+    lean = lean_on_edge(DISTRACTOR_START, 20 * DEG, ("table", "target"))
+    e = evidence(distractor_final=lean)
+    o = e.object("distractor")
+    assert o.max_displacement < 0.03 and not o.toppled and o.leaning and o.tilted
+    label = outcome(e)
+    assert label.y == 0 and label.failure_stage == "scene"
+    assert label.flags["leaning"] == label.flags["tilted"] == ("distractor",)
+    assert "displaced" not in label.flags and "toppled" not in label.flags
+
+
+def test_a_dense_mutually_supported_lean_fails_the_scene() -> None:
+    # Two distractors tipped towards each other, each leaning on the other, each moved
+    # under 30 mm; a third untouched. Every leaning block is named.
+    a0 = upright("distractor_0", TALL, 0.15, -0.05)
+    a1 = upright("distractor_1", TALL, 0.21, -0.05)
+    a2 = upright("distractor_2", TALL, -0.1, 0.0)
+    f0 = lean_on_edge(a0, 4 * DEG, ("distractor_1", "table"))
+    f1 = pivoted(
+        a1, (a1.position[0] - 0.025, -0.05), (0, 1, 0), -4 * DEG,
+        contacts=("distractor_0", "table"),
+    )  # fmt: skip
+    objects = tuple(judge(s, f) for s, f in ((a0, f0), (a1, f1), (a2, a2)))
+    assert all(o.max_displacement < 0.03 and not o.tilted for o in objects)
+    assert [o.leaning for o in objects] == [True, True, False]
+    e = evidence()
+    label = outcome(replace(e, objects=(e.object("target"), *objects)))
+    assert label.y == 0 and label.failure_stage == "scene"
+    assert label.flags == {"leaning": ("distractor_0", "distractor_1")}
+
+
+@pytest.mark.parametrize("degrees, tilted", [(4.95, False), (5.05, True)])
+def test_the_tilt_threshold(degrees, tilted) -> None:
+    # Unsupported (table contact only): above 5 degrees tilted fails; below, a block on
+    # no flat face with nothing else holding it up is only unresolved (a diagnostic).
+    final = lean_on_edge(DISTRACTOR_START, degrees * DEG, ("table",))
+    e = evidence(distractor_final=final)
+    o = e.object("distractor")
+    assert bool(o.tilted) == tilted and not o.leaning and o.resting_face_final is None
+    label = outcome(e)
+    assert (label.y, label.failure_stage) == ((0, "scene") if tilted else (1, ""))
+    assert ("tilted" in label.flags) is tilted and "unresolved_pose" in label.flags
+    # Touching a neighbour, the same pose is leaning either side of the threshold.
+    supported = outcome(evidence(distractor_final=replace(final, contacts=("table", "target"))))
+    assert supported.failure_stage == "scene" and "leaning" in supported.flags
+
+
+def test_an_upright_moving_block_touching_a_neighbour_is_unsettled_not_leaning() -> None:
+    final = replace(DISTRACTOR_START, linear_speed=0.02, contacts=("table", "target"))
+    e = evidence(distractor_final=final)
+    o = e.object("distractor")
+    assert o.unsettled and not o.leaning and o.unresolved_pose and not o.tilted
+    label = outcome(e)
+    assert label.y == 1 and set(label.flags) == {"unresolved_pose", "unsettled"}
+
+
+@pytest.mark.parametrize("name", ["unresolved_pose", "unsettled", "com_outside_base"])
+def test_each_remaining_diagnostic_alone_does_not_fail(name) -> None:
+    e = evidence()
+    flagged = replace(e.object("distractor"), **{name: True})
+    label = outcome(replace(e, objects=(e.object("target"), flagged)))
+    assert label.y == 1 and label.failure_stage == "" and label.flags == {name: ("distractor",)}
+
+
+@pytest.mark.parametrize(
+    "kw, stage",
+    [
+        (dict(grasp_success=False), "grasp"),
+        (dict(dropped=True, drop_phase="carry"), "transport"),
+        (dict(released=False), "release"),
+        (dict(placement=placement(in_goal=False, goal_margin=-0.01)), "placement"),
+    ],
+)
+def test_earlier_stages_keep_precedence_over_a_lean(kw, stage) -> None:
+    lean = lean_on_edge(DISTRACTOR_START, 20 * DEG, ("table", "target"))
+    label = outcome(evidence(distractor_final=lean, **kw))
+    assert label.y == 0 and label.failure_stage == stage
+    assert {"leaning", "tilted"} <= set(label.flags)
 
 
 def test_unintended_contacts_are_recorded_without_failing() -> None:

@@ -48,6 +48,11 @@ from robot_uncertainty.sim.decision import (  # noqa: E402
 )
 from robot_uncertainty.sim.distractor_trials import beside_scene, carry_path_scenes  # noqa: E402
 from robot_uncertainty.sim.outcome import PlacementCheck, PlacementTolerances  # noqa: E402
+from robot_uncertainty.sim.perturbation import (  # noqa: E402
+    manual_perturbation,
+    sample_perturbation,
+    zero_perturbation,
+)
 from robot_uncertainty.sim.pick_place import (  # noqa: E402
     CLEARANCE_PHASES,
     PlaceParams,
@@ -907,9 +912,9 @@ def measured_evidence(env, record, witness) -> BoundaryEvidence:
     )
 
 
-def run(env, snapshot, action, evaluation=None) -> SimpleNamespace:
+def run(env, snapshot, action, evaluation=None, perturbation=None) -> SimpleNamespace:
     """A real execution and its end boundary: witness, policy observation and evidence."""
-    record = execute_from_snapshot(env, snapshot, action, evaluation)
+    record = execute_from_snapshot(env, snapshot, action, evaluation, perturbation=perturbation)
     witness = decision._witness(read_witness(env))
     return SimpleNamespace(
         record=record,
@@ -1019,6 +1024,7 @@ def live(context, result, **changes) -> LiveTransition:
         action=record.action,
         evaluation=record.evaluation,
         identity=record.identity,
+        perturbation=record.perturbation,
         trace=record.trace,
         status=record.status,
         outcome=record.outcome,
@@ -1047,6 +1053,7 @@ def invalid_live(record, **changes) -> LiveTransition:
         action=record.action,
         evaluation=record.evaluation,
         identity=record.identity,
+        perturbation=record.perturbation,
         trace=record.trace,
         status=record.status,
         outcome=record.outcome,
@@ -1610,3 +1617,102 @@ def test_an_active_episode_needs_the_observation(context, run_a) -> None:
 #   reads them; the inspector must not need them).
 # - R5.4: simulator_error and nonfinite_state detected from MuJoCo warnings and the state.
 # - R5.5: reconstruction by root restore and prefix replay reproduces each boundary id.
+
+
+# --- Continuation is deterministic only: a perturbed R4 execution is refused ---------------
+#
+# LiveTransition.perturbation is the caller's declaration of the record's perturbation
+# (record.perturbation, as live() and invalid_live() pass it). It has no default, and
+# anything but None is refused before any other check. A false None is the caller-trust
+# boundary: for a planar-only perturbation the detached evidence cannot show it.
+
+REFUSED = "a perturbed execution cannot be continued"
+PLANAR = (0.004, -0.003, 0.0)  # dx, dy (m), dyaw (rad)
+YAW = (0.0, 0.0, 0.05)
+
+
+@pytest.fixture(scope="module")
+def perturbed_runs(denv, root, actions):
+    """beside0 candidate B executed with a genuine planar-only and yaw-only perturbation."""
+    return {
+        name: run(denv, root, actions[1], perturbation=manual_perturbation(*offsets))
+        for name, offsets in (("planar", PLANAR), ("yaw", YAW))
+    }
+
+
+def test_the_perturbation_declaration_has_no_default(context, run_b) -> None:
+    (field,) = [f for f in dataclasses.fields(LiveTransition) if f.name == "perturbation"]
+    assert field.default is dataclasses.MISSING
+    assert field.default_factory is dataclasses.MISSING
+    fields = substituted(live(context, run_b))
+    del fields["perturbation"]
+    with pytest.raises(TypeError, match="perturbation"):
+        LiveTransition(**fields)
+    assert live(context, run_b).perturbation is None  # declared, from the record
+
+
+def test_a_genuine_planar_only_perturbed_execution_cannot_be_continued(
+    context, perturbed_runs
+) -> None:
+    result = perturbed_runs["planar"]
+    record = result.record
+    assert record.perturbation.dyaw == 0.0 and (record.perturbation.dx, record.perturbation.dy)
+    assert record.status in ("success", "failure", "abort")
+    assert record.outcome.grasp_yaw == record.outcome.nominal_grasp_yaw  # no yaw to catch
+    with pytest.raises(ContinuationError, match=REFUSED):
+        live(context, result)
+    # Only the restriction refuses it: declared falsely as unperturbed, the same detached
+    # evidence passes every other local and contextual check (the caller-trust boundary).
+    falsely = live(context, result, perturbation=None)
+    check_transition(context, falsely)
+    check_episode(context, (falsely,))
+
+
+def test_a_genuine_yaw_perturbed_execution_is_refused_declared_or_not(
+    context, perturbed_runs
+) -> None:
+    result = perturbed_runs["yaw"]
+    assert result.record.outcome.grasp_yaw != result.record.outcome.nominal_grasp_yaw
+    with pytest.raises(ContinuationError, match=REFUSED):
+        live(context, result)
+    with pytest.raises(ContinuationError, match="grasp yaw"):
+        live(context, result, perturbation=None)  # a false None contradicts the grasp yaw
+
+
+@pytest.mark.parametrize(
+    "perturbation",
+    [
+        zero_perturbation(),
+        manual_perturbation(-0.0, -0.0, -0.0),
+        manual_perturbation(*PLANAR),
+        manual_perturbation(*YAW),
+        sample_perturbation(0.004, 0.0, ("tests", "continuation", "0")),
+        sample_perturbation(0.0, 0.0, ("tests", "continuation", "1")),
+        "deterministic",
+    ],
+    ids=["zero", "signed_zero", "planar", "yaw", "sampled_planar", "sampled_zero", "not_one"],
+)
+def test_any_declared_perturbation_is_refused_whatever_its_offsets(
+    context, run_b, perturbation
+) -> None:
+    """Lightweight: B's genuine unperturbed evidence with a declared perturbation, refused
+    at construction and, past it (the deliberate bypass), by check_transition."""
+    good = live(context, run_b)
+    check_transition(context, good)
+    with pytest.raises(ContinuationError, match=REFUSED):
+        LiveTransition(**substituted(good, perturbation=perturbation))
+    with pytest.raises(ContinuationError, match=REFUSED):
+        check_transition(context, unchecked(**substituted(good, perturbation=perturbation)))
+
+
+def test_a_perturbed_incomplete_execution_is_refused(denv, root, actions) -> None:
+    strict = make_evaluation(tolerances=PlacementTolerances(max_support_gap=1e-15))
+    with pytest.raises(ExecutionFailed) as caught:
+        execute_from_snapshot(
+            denv, root, actions[1], strict, perturbation=manual_perturbation(*PLANAR)
+        )
+    record = caught.value.record
+    assert record.status == "incomplete" and record.perturbation is not None
+    with pytest.raises(ContinuationError, match=REFUSED):
+        invalid_live(record)
+    assert invalid_live(record, perturbation=None).disposition.status == "invalid"

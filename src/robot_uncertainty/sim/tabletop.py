@@ -12,6 +12,7 @@ from robosuite.models.objects import BoxObject
 from robosuite.models.tasks import ManipulationTask
 from robosuite.utils.mjcf_utils import new_site
 
+from robot_uncertainty.sim.perturbation import ExecutionPerturbation
 from robot_uncertainty.sim.primitives import (
     GraspResult,
     box_yaw,
@@ -496,13 +497,15 @@ def grasp_block_from_above(
     grasp_height: float | None = None,
     lift_height: float = 0.10,
     closing_heading: float | None = None,
+    perturbation: ExecutionPerturbation | None = None,
 ) -> GraspResult:
     """Observe a block and run the scripted top grasp on it, planned from the observation.
 
     The grasp height comes from the observed block height (top_grasp_height) unless
     given; lift_height is how far the grasp point is raised; closing_heading, if given,
-    is a decided finger-closing heading (see top_grasp). Success is still judged from
-    the true state inside top_grasp.
+    is a decided finger-closing heading (see top_grasp). perturbation, if given, offsets
+    the commanded grasp after it is planned (see top_grasp); the observation is not
+    perturbed. Success is still judged from the true state inside top_grasp.
     """
     target = env.observe().object(name)
     if grasp_height is None:
@@ -516,6 +519,7 @@ def grasp_block_from_above(
         grasp_height=grasp_height,
         lift_height=lift_height,
         closing_heading=closing_heading,
+        perturbation=perturbation,
     )
 
 

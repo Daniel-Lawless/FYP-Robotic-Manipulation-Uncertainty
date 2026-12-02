@@ -11,6 +11,7 @@ from robot_uncertainty.sim import decision
 from robot_uncertainty.sim.actions import execution_heading
 from robot_uncertainty.sim.decision import DecisionSnapshot, StateWitness
 from robot_uncertainty.sim.outcome import ROBOT, PlacementCheck, target_placed
+from robot_uncertainty.sim.perturbation import ExecutionPerturbation
 from robot_uncertainty.sim.pick_place import CLEARANCE_PHASES, ENVIRONMENT
 from robot_uncertainty.sim.primitives import aligned_grasp_yaw, box_yaw, heading
 from robot_uncertainty.sim.replay import (
@@ -91,6 +92,16 @@ from robot_uncertainty.sim.tabletop import (
 #   steps) or reconstruction by root restore and prefix replay (R5.5).
 # Records are frozen and their arrays are read-only views of immutable bytes; nothing guards
 # against deliberate object.__setattr__ on a frozen record.
+#
+# Continuation is deterministic only. An R4 execution may carry an Option C perturbation
+# (ReplayRecord.perturbation); continuing from a perturbed execution is unsupported.
+# LiveTransition takes the execution's parts detached from their ReplayRecord, so the record's
+# own binding of the perturbation (record_id) does not come with them: the caller declares
+# it (LiveTransition.perturbation, record.perturbation as R4 gave it), with no default, and
+# anything but None is refused. The declaration is trusted like the rest of the detached
+# evidence. A false None for a yaw perturbation contradicts the grasp yaw check; for a
+# planar-only perturbation (dx, dy without dyaw) nothing in the detached fields shows it, so
+# only the live session or prefix replay (R5.3, R5.5), which hold the record, can establish it.
 
 # Reason codes, in precedence order (REASONS order is the order every record lists them in).
 INVALIDITY = (
@@ -1001,6 +1012,9 @@ class LiveTransition:
     - next_observation: required when active, absent when invalid, optional when the episode
       ended; when given, the observation the end witness records, field for field, of the
       observed objects in their order.
+    - perturbation None: the execution unperturbed, whatever its status (complete or not);
+      continuing from a perturbed one is unsupported. It is the caller's declaration,
+      record.perturbation, and has no default (see the module comment).
     For an incomplete execution there is no endpoint binding: the state may have moved past
     the last recorded row (an attempted step), so its end witness and any assessment are
     diagnostics only, and its disposition is invalid. PlaceParams beyond the step limits
@@ -1012,6 +1026,9 @@ class LiveTransition:
     action: ReplayAction
     evaluation: ReplayEvaluation
     identity: ExecutionIdentity
+    # The R4 record's perturbation (ReplayRecord.perturbation), declared by the caller and
+    # required to be None: continuation is deterministic only (see the module comment).
+    perturbation: ExecutionPerturbation | None
     trace: ExecutionTrace | None
     status: str
     outcome: ReplayOutcome | None
@@ -1027,6 +1044,11 @@ class LiveTransition:
         self.validate()
 
     def validate(self) -> None:
+        _require(
+            self.perturbation is None,
+            "a perturbed execution cannot be continued: stochastic continuation is "
+            f"unsupported (perturbation {getattr(self.perturbation, 'perturbation_id', None)})",
+        )
         for name, kind in (
             ("lineage", TransitionLineage),
             ("action", ReplayAction),

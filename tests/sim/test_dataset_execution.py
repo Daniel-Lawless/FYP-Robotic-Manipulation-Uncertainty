@@ -620,3 +620,107 @@ def test_a_clean_provenance_dataset_is_analysis_ready(plan_dir, session, tmp_pat
     (out / "FINALISED").write_bytes(dumps(finalised))
     with pytest.raises(IntegrityError):
         open_for_analysis(out, allow_diagnostic=True)
+
+
+# --- Datasets hold deterministic executions only ------------------------------------------
+#
+# Genuine perturbed R4 records, refused where they enter a dataset: the producer (a perturbed
+# execution injected into Session.process) and assembly and validation (a retained record
+# replaced by a perturbed execution of the same action, its summary consistent). Each
+# refusal is evidence.require_unperturbed's: the control disables it and shows what the
+# other checks make of the same record.
+
+from robot_uncertainty.dataset import evidence  # noqa: E402
+from robot_uncertainty.sim.perturbation import (  # noqa: E402
+    manual_perturbation,
+    sample_perturbation,
+    zero_perturbation,
+)
+
+PERTURBED = "perturbed execution"
+PERTURBATIONS = {
+    "planar": manual_perturbation(0.004, -0.003, 0.0),
+    "zero": zero_perturbation(),
+    "sampled_planar": sample_perturbation(0.002, 0.0, ("tests", "dataset", "0")),
+    "yaw": manual_perturbation(0.0, 0.0, 0.05),
+}
+
+
+def without_the_restriction(patch) -> None:
+    patch.setattr(evidence, "require_unperturbed", lambda record: None)
+
+
+@pytest.mark.parametrize("name", list(PERTURBATIONS))
+def test_the_producer_refuses_a_perturbed_execution(monkeypatch, session, beside, processed, name):
+    perturbation = PERTURBATIONS[name]
+    real = replay.execute_from_snapshot
+
+    def perturbed(*args, **kwargs):
+        return real(*args, **kwargs, perturbation=perturbation)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(replay, "execute_from_snapshot", perturbed)
+        with pytest.raises(IntegrityError, match=PERTURBED):
+            session.process(beside, beside["root_id"])
+        if name == "planar":
+            return  # its control is the assembly test's
+        without_the_restriction(patch)
+        if name == "yaw":
+            with pytest.raises(IntegrityError, match="not the pre-action resolved heading"):
+                session.process(beside, beside["root_id"])
+            return
+        result = session.process(beside, beside["root_id"])  # nothing else refuses it
+    outcomes = result.root["outcomes"]
+    if name == "zero":  # the same execution, bit for bit, under another execution identity
+        for got, expected in zip(outcomes, processed.root["outcomes"], strict=True):
+            assert got["record_id"] != expected["record_id"]
+            for key in ("status", "y", "final_state_id", "outcome_id", "grasp_yaw", "sim_time"):
+                assert got[key] == expected[key]
+
+
+@pytest.fixture(scope="module")
+def perturbed_dataset(executed, session, tmp_path_factory):
+    """The executed smoke dataset with BROAD's retained (success) record replaced by a genuine
+    planar-only perturbed execution of the same action, its outcome summary made consistent
+    with it and the root resealed: only its perturbation is foreign to a dataset."""
+    out = tmp_path_factory.mktemp("perturbed") / "smoke"
+    shutil.copytree(executed, out)
+    root_dir = out / "roots" / BROAD
+    o = retained_outcome(out)
+    row = loads(read_bytes(root_dir / "root.json"))["actions"][o["slot"]]
+    snapshot = decision.decode_snapshot(read_bytes(root_dir / "snapshot.r3"))
+    with pytest.MonkeyPatch.context() as patch:
+        pin_git(patch, modified=True)  # the fixture's provenance
+        record = replay.execute_from_snapshot(
+            session.env,
+            snapshot,
+            spec_for(row),
+            session.evaluation,
+            perturbation=PERTURBATIONS["planar"],
+        )
+    assert record.identity.identity_id == o["identity_id"]
+    assert record.status == o["status"] == "success"
+    assert execution.f8_bytes(record.outcome.grasp_yaw) == execution.f8_bytes(
+        row["executed_heading"]
+    )  # planar only: the heading checks cannot see it
+    (root_dir / o["audit"]).write_bytes(replay.encode_replay(record))
+    with pytest.MonkeyPatch.context() as patch:
+        without_the_restriction(patch)
+        summary = evidence.record_summary(record)
+    edit_outcome(out, BROAD, o["slot"], **summary)  # and reseal
+    assert summary["record_id"] != o["record_id"]
+    return out
+
+
+def test_assembly_and_validation_refuse_a_retained_perturbed_record(perturbed_dataset, tmp_path):
+    refused, control = tmp_path / "refused", tmp_path / "control"
+    shutil.copytree(perturbed_dataset, refused)
+    shutil.copytree(perturbed_dataset, control)
+    with pytest.raises(IntegrityError, match=PERTURBED):
+        storage.assemble(refused, allow_diagnostic=True)
+    with pytest.MonkeyPatch.context() as patch:
+        without_the_restriction(patch)
+        storage.assemble(control, allow_diagnostic=True)  # nothing else refuses it
+        validate_dataset(control)
+    with pytest.raises(IntegrityError, match=PERTURBED):
+        validate_dataset(control)  # a finalised dataset holding one is refused too

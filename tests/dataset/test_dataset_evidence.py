@@ -55,7 +55,9 @@ def technical(with_record: bool, **changes):
 
 VALID = {
     "success": labelled(),
-    "success with a non-deciding flag": labelled(flags=["collision_object", "tilted"]),
+    "success with a non-deciding flag": labelled(
+        flags=["collision_object", "unresolved_pose", "unsettled", "com_outside_base"]
+    ),
     "placement failure": labelled(
         status="failure", y=0, failure_stage="placement", flags=["placement_failure"]
     ),
@@ -131,9 +133,51 @@ INVALID = {
     "no record but record identity": technical(False, identity_source="record"),
     "no record but retained": technical(False, audit="audit/a0.replay"),
     "unknown status": labelled(status="skipped"),
+    # Outcome rules 2: a tilted or leaning block fails the scene.
+    "success with a tilted block": labelled(flags=["collision_object", "tilted"]),
+    "success with a leaning block": labelled(flags=["leaning"]),
 }
 
 
 @pytest.mark.parametrize("name", sorted(INVALID))
 def test_each_contradictory_summary_is_rejected(name):
     assert summary_problems(copy.deepcopy(INVALID[name]), 0) != []
+
+
+# --- Datasets hold deterministic executions only ---------------------------------------------
+#
+# record_summary is the one extraction every dataset record passes through (producer and
+# checks); it refuses any perturbed record, whatever its law or offsets. Real records are
+# exercised end to end in tests/sim/test_dataset_execution.py; here the refusal is shown
+# for each kind of perturbation on a stand-in that has no other field to fail on.
+
+from types import SimpleNamespace  # noqa: E402
+
+from robot_uncertainty.dataset.evidence import record_summary  # noqa: E402
+from robot_uncertainty.dataset.files import IntegrityError  # noqa: E402
+from robot_uncertainty.sim.perturbation import (  # noqa: E402
+    manual_perturbation,
+    sample_perturbation,
+    zero_perturbation,
+)
+
+PERTURBATIONS = {
+    "planar": manual_perturbation(0.004, -0.003, 0.0),
+    "yaw": manual_perturbation(0.0, 0.0, 0.05),
+    "zero": zero_perturbation(),
+    "signed_zero": manual_perturbation(-0.0, -0.0, -0.0),
+    "sampled_planar": sample_perturbation(0.002, 0.0, ("tests", "dataset", "0")),
+    "sampled_zero_scales": sample_perturbation(0.0, 0.0, ("tests", "dataset", "1")),
+}
+
+
+def test_a_sampled_planar_perturbation_keeps_the_nominal_heading():
+    p = PERTURBATIONS["sampled_planar"]
+    assert p.law != "manual" and p.dyaw == 0.0 and (p.dx, p.dy) != (0.0, 0.0)
+
+
+@pytest.mark.parametrize("name", sorted(PERTURBATIONS))
+def test_every_perturbed_record_is_refused_whatever_its_offsets(name):
+    stand_in = SimpleNamespace(record_id="r" * 64, perturbation=PERTURBATIONS[name])
+    with pytest.raises(IntegrityError, match="perturbed execution .* stochastic executions"):
+        record_summary(stand_in)

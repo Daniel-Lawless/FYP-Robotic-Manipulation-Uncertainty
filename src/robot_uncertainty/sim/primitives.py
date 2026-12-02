@@ -9,6 +9,7 @@ import robosuite.utils.transform_utils as T
 from robosuite.environments.base import MujocoEnv
 
 from robot_uncertainty.sim.actions import execution_heading
+from robot_uncertainty.sim.perturbation import ExecutionPerturbation
 
 GRIPPER_OPEN, GRIPPER_CLOSED = -1.0, 1.0
 
@@ -112,7 +113,10 @@ class GraspResult:
     true_yaw: float = 0.0  # object's true face yaw at the start
     observed_yaw: float = 0.0  # face yaw the grasp was planned from
     start_yaw: float = 0.0  # gripper yaw at the start
-    target_yaw: float = 0.0  # selected gripper yaw
+    target_yaw: float = 0.0  # commanded gripper yaw: the nominal one plus any perturbation
+    # The gripper yaw resolved from the observation before any perturbation (equal to
+    # target_yaw, bit for bit, when there is none or its dyaw is zero).
+    nominal_target_yaw: float = 0.0
     # Object body axis (0, 1, 2) along the fingers as the grip closes; None if the close
     # never ran.
     face_axis: int | None = -1
@@ -272,6 +276,7 @@ def top_grasp(
     min_lift: float = 0.05,
     grasp_height: float = 0.0,
     closing_heading: float | None = None,
+    perturbation: ExecutionPerturbation | None = None,
 ) -> GraspResult:
     """Grasp an object from above at its observed pose and lift it.
 
@@ -291,7 +296,31 @@ def top_grasp(
     closing_heading, if given, is a finger-closing heading decided beforehand (an
     actions.GraspAction); the wrist then follows actions.execution_heading on
     object_yaw instead of the least-rotation face pair.
+
+    perturbation, if given (Option C; see the perturbation module), offsets the commanded
+    grasp once the nominal grasp is resolved: the grasp point by (dx, dy) in the world
+    plane and the gripper yaw by dyaw. The pregrasp, descend and lift targets use the
+    perturbed pose; open, close, hold and the withdraw (planned from the pose reached)
+    are unchanged, and nothing is re-observed or re-planned. It perturbs the command, not
+    the motion: the achieved pose is what the controller's tolerances and the contacts
+    make of it. A zero offset is not added at all, so None, the zero perturbation and
+    any zero component reproduce the unperturbed grasp bit for bit (a -0.0 included).
+    nominal_target_yaw is the yaw before the offset, target_yaw the yaw commanded.
+
+    The success check keeps its 2 cm criterion on the distance from the grip site to the
+    object's grasp point (its centre raised by grasp_height). An off-centre grasp that
+    holds the object firmly starts with that distance near the planar offset (less along
+    the closing axis, where the fingers centre the object), so a large enough offset
+    fails the declared criterion even when the object is lifted and held: a criterion
+    failure, distinct from a physical miss. pick_and_place's drop check uses the same
+    radius (HELD_RADIUS).
     """
+    if perturbation is not None:
+        if type(perturbation) is not ExecutionPerturbation:
+            raise TypeError(
+                f"perturbation must be an ExecutionPerturbation, not {type(perturbation).__name__}"
+            )
+        perturbation.validate()  # ValueError, before anything moves
     arm = OSCArm(env)
     body_id = arm.model.body(object_body).id
     start_wall, start_sim = time.perf_counter(), arm.data.time
@@ -303,17 +332,26 @@ def top_grasp(
     true_start_yaw = box_yaw(true_object_rot())
     start_yaw = heading(arm.eef_rot())
     if closing_heading is None:
-        grasp_yaw = aligned_grasp_yaw(object_yaw, start_yaw, symmetry)
-        commanded_heading = grasp_yaw
+        nominal_grasp_yaw = aligned_grasp_yaw(object_yaw, start_yaw, symmetry)
+        commanded_heading = nominal_grasp_yaw
     else:
-        grasp_yaw = execution_heading(closing_heading, object_yaw, start_yaw)
+        nominal_grasp_yaw = execution_heading(closing_heading, object_yaw, start_yaw)
         commanded_heading = closing_heading
-    grasp_rot = top_down_rotation(grasp_yaw)
     commanded = [np.cos(commanded_heading), np.sin(commanded_heading), 0.0]
     commanded_face_axis = int(np.argmax(np.abs(true_object_rot()[:, :2].T @ commanded)))
 
     # Adding a zero offset is exact, so grasp_height=0 reproduces the Lift results.
-    grasp_pos = object_pos + [0.0, 0.0, grasp_height]
+    nominal_grasp_pos = object_pos + [0.0, 0.0, grasp_height]
+    # The perturbation, applied once; a zero offset is not added (-0.0 + 0.0 is +0.0).
+    if perturbation is None or perturbation.dyaw == 0.0:
+        grasp_yaw = nominal_grasp_yaw
+    else:
+        grasp_yaw = nominal_grasp_yaw + perturbation.dyaw
+    if perturbation is None or (perturbation.dx == 0.0 and perturbation.dy == 0.0):
+        grasp_pos = nominal_grasp_pos
+    else:
+        grasp_pos = nominal_grasp_pos + np.array([perturbation.dx, perturbation.dy, 0.0])
+    grasp_rot = top_down_rotation(grasp_yaw)
     above = grasp_pos + [0.0, 0.0, pregrasp_height]
     phases = [
         arm.hold("open", GRIPPER_OPEN, steps=10),
@@ -358,6 +396,7 @@ def top_grasp(
         observed_yaw=float(object_yaw),
         start_yaw=start_yaw,
         target_yaw=grasp_yaw,
+        nominal_target_yaw=nominal_grasp_yaw,
         face_axis=face_axis,
         wrist_rotation=grasp_yaw - start_yaw,
         yaw_error=yaw_error,
