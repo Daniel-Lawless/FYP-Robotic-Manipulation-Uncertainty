@@ -370,6 +370,14 @@ def test_the_preflight_runs_again_on_resume(stages, monkeypatch):
         ({"runtime": [["system", "Linux"], ["OMP_NUM_THREADS", "4"]]}, False),
         ({"configuration": [["pyproject.toml", "6" * 64]]}, False),
         ({"semantic_versions": [["record", 4], ["outcome", 2]]}, False),
+        # v2 and v3 outcome rules (the held criterion) never combine: its sources and
+        # its semantic version are both part of the contract.
+        ({"sources": {"src/robot_uncertainty/sim/pick_place.py": "9" * 64}}, False),
+        ({"sources": {"src/robot_uncertainty/sim/primitives.py": "9" * 64}}, False),
+        (
+            {"semantic_versions": [["record", 3], ["outcome", 2], ["outcome_rules", 3]]},
+            False,
+        ),
         ({"status": "modified"}, False),
     ],
 )

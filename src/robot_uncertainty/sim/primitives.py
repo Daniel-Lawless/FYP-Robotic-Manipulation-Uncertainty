@@ -31,6 +31,116 @@ WITHDRAW_TOL = 0.01  # m
 WITHDRAW_STEPS = 100
 
 
+# The held criterion (replay.OUTCOME_RULES_VERSION 3). An object is held while it is clamped
+# between both fingers (it touches a left-finger geom and a right-finger geom), touches
+# nothing outside the robot, and has moved less than HELD_SLIP relative to the gripper since
+# a phase-specific reference: the end of the close for top_grasp's check, the end of the
+# grasp for pick_and_place's drop check. The relative position is taken in the grip-site
+# frame (grip_frame_position), so a rigidly held object shows no slip however the gripper
+# moves or turns. Where on the faces the fingers bit (the grasp point's distance from the grip
+# site, pick_place.HELD_RADIUS) is diagnostic, not part of the criterion: an off-centre grasp
+# that holds the object firmly is held.
+HELD_SLIP = 0.010  # m
+
+
+@dataclass(frozen=True)
+class GripGeoms:
+    """Geom ids of the left finger, the right finger and every robot geom (arm and gripper,
+    the fingers included); anything else (table, floor, mount, other objects) is external."""
+
+    left: frozenset[int]
+    right: frozenset[int]
+    robot: frozenset[int]
+
+
+def grip_geoms(env: MujocoEnv) -> GripGeoms:
+    """The fingers from the gripper model's important geoms; the robot geoms by the robot
+    and gripper naming prefixes."""
+    robot = env.robots[0]
+    gripper = robot.gripper["right"]
+    model = env.sim.model._model
+
+    def ids(names) -> frozenset[int]:
+        return frozenset(int(model.geom(n).id) for n in names)
+
+    prefixes = (robot.robot_model.naming_prefix, gripper.naming_prefix)
+    return GripGeoms(
+        left=ids(gripper.important_geoms["left_finger"]),
+        right=ids(gripper.important_geoms["right_finger"]),
+        robot=frozenset(
+            g for g in range(model.ngeom) if (model.geom(g).name or "").startswith(prefixes)
+        ),
+    )
+
+
+def body_geoms(model: mujoco.MjModel, body: int) -> frozenset[int]:
+    return frozenset(int(g) for g in np.flatnonzero(model.geom_bodyid == body))
+
+
+def contact_pairs(data: mujoco.MjData) -> list[tuple[int, int]]:
+    """The geom pair of every current contact (the list the last physics step built)."""
+    return [(int(a), int(b)) for a, b in data.contact.geom[: data.ncon]]
+
+
+def clamp_state(pairs, object_geoms: frozenset[int], grip: GripGeoms) -> tuple[bool, bool]:
+    """(bilateral, external) for an object, from contact geom pairs: bilateral when it
+    touches a left-finger geom and a right-finger geom; external when it touches any geom
+    outside the robot (a support other than the gripper). One finger, or the palm alone,
+    is never bilateral."""
+    left = right = external = False
+    for a, b in pairs:
+        if a in object_geoms and b not in object_geoms:
+            other = b
+        elif b in object_geoms and a not in object_geoms:
+            other = a
+        else:
+            continue
+        left = left or other in grip.left
+        right = right or other in grip.right
+        external = external or other not in grip.robot
+    return left and right, external
+
+
+def grip_frame_position(
+    object_pos: np.ndarray, eef_pos: np.ndarray, eef_rot: np.ndarray
+) -> np.ndarray:
+    """An object's position relative to the grip site, in the grip-site frame."""
+    return eef_rot.T @ (object_pos - eef_pos)
+
+
+def held_slip(position: np.ndarray, reference: np.ndarray) -> float:
+    """Relative slip: how far an object's grip-frame position moved from a reference."""
+    return float(np.linalg.norm(position - reference))
+
+
+def slipped(slip: float) -> bool:
+    """The held criterion's slip clause: lost at HELD_SLIP or more."""
+    return slip >= HELD_SLIP
+
+
+def held_at_grasp(bilateral: bool, external: bool, slip: float) -> bool:
+    """The held clauses of top_grasp's success check (with lift and finger gap there):
+    clamped by both fingers, no external support, slip since the end of the close under
+    HELD_SLIP."""
+    return bool(bilateral and not external and not slipped(slip))
+
+
+def transport_losses(
+    local: list[np.ndarray], bilateral, carried: list[int]
+) -> tuple[list[float], list[int]]:
+    """pick_and_place's drop check. local[i] and bilateral[i]: the target's grip-frame
+    position and bilateral clamp after control step i + 1; carried: the carry and lower
+    step indices, in order. Returns each carried step's slip from the step before the first
+    carried one (the end of the grasp) and the steps at which the target was lost: not
+    clamped by both fingers, or slipped HELD_SLIP or more."""
+    if not carried:
+        return [], []
+    reference = local[carried[0] - 1]
+    slips = [held_slip(local[i], reference) for i in carried]
+    lost = [i for i, s in zip(carried, slips, strict=True) if slipped(s) or not bilateral[i]]
+    return slips, lost
+
+
 def wrap_angle(angle: float, period: float = 2 * np.pi) -> float:
     """Wrap an angle into [-period/2, period/2)."""
     return float((angle + period / 2) % period - period / 2)
@@ -289,9 +399,12 @@ def top_grasp(
     now the true values); symmetry is the object's rotational symmetry about vertical
     (pi/2 for a square cross-section). The grasp point is grasp_height above object_pos:
     zero, the centre, for short objects; see top_grasp_height for tall ones. Success is
-    judged from the true pose of object_body: at the end of the grasp (after the hold),
-    the object has risen at least min_lift, is still between the fingers, and the
-    fingers have not closed on nothing; it is False whenever the close never ran.
+    judged from the true pose of object_body and the contacts at the end of the grasp
+    (after the hold, or the timed-out lift): the object has risen at least min_lift, the
+    fingers have not closed on nothing, and it is held (see HELD_SLIP): clamped between
+    both fingers, touching nothing outside the robot, and moved less than HELD_SLIP in the
+    grip-site frame since the end of the close. It is False whenever the close never ran.
+    Success is evaluation only: it changes no command or phase.
 
     closing_heading, if given, is a finger-closing heading decided beforehand (an
     actions.GraspAction); the wrist then follows actions.execution_heading on
@@ -307,13 +420,12 @@ def top_grasp(
     any zero component reproduce the unperturbed grasp bit for bit (a -0.0 included).
     nominal_target_yaw is the yaw before the offset, target_yaw the yaw commanded.
 
-    The success check keeps its 2 cm criterion on the distance from the grip site to the
-    object's grasp point (its centre raised by grasp_height). An off-centre grasp that
-    holds the object firmly starts with that distance near the planar offset (less along
-    the closing axis, where the fingers centre the object), so a large enough offset
-    fails the declared criterion even when the object is lifted and held: a criterion
-    failure, distinct from a physical miss. pick_and_place's drop check uses the same
-    radius (HELD_RADIUS).
+    An off-centre grasp that holds the object firmly leaves the grasp point (the object's
+    centre raised by grasp_height) away from the grip site by about the offset along the
+    finger pads, which the closing fingers do not centre. Under outcome rules 2 a 2 cm
+    radius on that distance decided success, so such a grasp failed although the object was
+    held; under rules 3 the distance is a diagnostic (pick_place.HELD_RADIUS) and holding is
+    judged by contact and relative slip.
     """
     if perturbation is not None:
         if type(perturbation) is not ExecutionPerturbation:
@@ -323,6 +435,8 @@ def top_grasp(
         perturbation.validate()  # ValueError, before anything moves
     arm = OSCArm(env)
     body_id = arm.model.body(object_body).id
+    grip = grip_geoms(env)
+    object_geoms = body_geoms(arm.model, body_id)
     start_wall, start_sim = time.perf_counter(), arm.data.time
     object_start = arm.data.xpos[body_id].copy()
 
@@ -368,6 +482,8 @@ def top_grasp(
         face_axis = int(np.argmax(np.abs(true_object_rot().T @ finger_axis)))
         lifted = grasp_pos + [0.0, 0.0, lift_height]
         phases.append(arm.hold("close", GRIPPER_CLOSED, steps=15))
+        # The held criterion's reference: the object in the grip-site frame as the close ends.
+        close_reference = grip_frame_position(arm.data.xpos[body_id], arm.eef_pos(), arm.eef_rot())
         phases.append(arm.move_to("lift", lifted, grasp_rot, gripper=GRIPPER_CLOSED, pos_tol=0.01))
         if phases[-1].reached:
             phases.append(arm.hold("hold", GRIPPER_CLOSED, steps=10))
@@ -379,12 +495,17 @@ def top_grasp(
     object_final = arm.data.xpos[body_id].copy()
     eef_final = arm.eef_pos()
     finger_gap = arm.finger_gap()
-    # "Still between the fingers": the true grasp point stays within 2 cm of the grip site.
-    success = close_executed and (
-        object_final[2] - object_start[2] >= min_lift
-        and np.linalg.norm(object_final + [0.0, 0.0, grasp_height] - eef_final) < 0.02
-        and finger_gap > 0.005
-    )
+    success = False
+    if close_executed:
+        # Held at the end of the grasp: clamped by both fingers, no external support, and no
+        # relative slip of HELD_SLIP or more since the end of the close (see HELD_SLIP).
+        bilateral, external = clamp_state(contact_pairs(arm.data), object_geoms, grip)
+        final = grip_frame_position(object_final, eef_final, arm.eef_rot())
+        success = (
+            object_final[2] - object_start[2] >= min_lift
+            and finger_gap > 0.005
+            and held_at_grasp(bilateral, external, held_slip(final, close_reference))
+        )
     return GraspResult(
         success=bool(success),
         phases=phases,

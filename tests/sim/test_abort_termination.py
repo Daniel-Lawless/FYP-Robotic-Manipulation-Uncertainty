@@ -457,5 +457,8 @@ def test_readiness_problems() -> None:
     assert readiness_problems(ok, "empty", free, pairs) == ("fingers-table contact",)
 
 
-def test_held_radius_is_the_grasp_criterion() -> None:
-    assert HELD_RADIUS == 0.02  # top_grasp's "still between the fingers" radius
+def test_held_radius_is_a_diagnostic_and_the_slip_limit_is_10_mm() -> None:
+    # Outcome rules 3: the 2 cm grasp-point radius is proximity only (and the near_grip term
+    # of the final holding assessment); the held criterion's slip limit is 10 mm.
+    assert HELD_RADIUS == 0.02
+    assert primitives.HELD_SLIP == pick_place.HELD_SLIP == 0.010

@@ -88,8 +88,14 @@ RECORD_VERSION = 3
 # primitive 2: top_grasp takes an optional perturbation of the commanded grasp (unperturbed
 # executions are unchanged). outcome_rules 2: tilted and leaning blocks fail the scene, and
 # leaning is judged on the final geometry whatever the block's speed (outcome.FLAGS).
+# outcome_rules 3: the held criterion (primitives.HELD_SLIP) decides top_grasp's success check
+# and pick_and_place's drop check (bilateral finger clamp, no external support, relative slip
+# under 10 mm in the grip-site frame, so result.max_slip is now grip-frame); the 2 cm
+# grasp-point radius (pick_place.HELD_RADIUS) is a diagnostic. Both checks are evaluation, so
+# commands, phases, traces and final states are unchanged and the primitive version stays 2;
+# labels, outcome ids and record ids change, so version 2 records are refused (see below).
 PRIMITIVE_VERSION = 2
-OUTCOME_RULES_VERSION = 2
+OUTCOME_RULES_VERSION = 3
 SEMANTIC_VERSIONS = (
     ("action", ACTION_VERSION),
     ("evaluation", EVALUATION_VERSION),

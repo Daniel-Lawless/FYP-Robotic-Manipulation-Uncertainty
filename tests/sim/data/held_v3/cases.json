@@ -1,0 +1,320 @@
+{
+ "note": "Frozen stoch_pilot_v1 decisions (plan d6a5f4d8...) for the outcome-rules-3 held criterion regression: v2 labels, trace_id and final_state_id recorded by the committed v2 implementation (7695fb9); expected v3 labels.",
+ "cases": [
+  {
+   "unit_id": "sp1-d1-focused_grasp-0000004/r05/a1",
+   "snapshot": "sp1-d1-focused_grasp-0000004.snapshot",
+   "snapshot_sha256": "84674f4e37b2c579fb9da4ba7f126e08c38ea395e1efadfdde0034b0a983fdad",
+   "count": 1,
+   "layout": {
+    "distractor_0": [
+     -0.008477762403178987,
+     -0.10844552356126014,
+     -2.68068232997344
+    ],
+    "target": [
+     -0.05778502609648515,
+     -0.13627678113458103,
+     -2.910099791785804
+    ]
+   },
+   "closing_heading": 1.8022891885988859,
+   "action_id": "57d51d7efe41795411cbf1079c0ccf8b69859572ac4a0de35dfaee64a29f234b",
+   "rollout": 5,
+   "perturbation_id": "27145024901416c477843b878f667e8c0a0f5bd731baadde42e238454791ecf5",
+   "v2": {
+    "y": 0,
+    "flags": [
+     "dropped",
+     "grasp_miss"
+    ],
+    "trace_id": "a75dad803eaa2d83958ef2627f6e1249fea2a87ff0729dadf39cf78ba2c45c0e",
+    "final_state_id": "fe928a119630313d2f422ae8cdbe6a988297dd4ab29e965c0c362a3c7f1a34d6"
+   },
+   "v3": {
+    "y": 1,
+    "flags": []
+   }
+  },
+  {
+   "unit_id": "sp1-d1-focused_grasp-0000004/r09/a1",
+   "snapshot": "sp1-d1-focused_grasp-0000004.snapshot",
+   "snapshot_sha256": "84674f4e37b2c579fb9da4ba7f126e08c38ea395e1efadfdde0034b0a983fdad",
+   "count": 1,
+   "layout": {
+    "distractor_0": [
+     -0.008477762403178987,
+     -0.10844552356126014,
+     -2.68068232997344
+    ],
+    "target": [
+     -0.05778502609648515,
+     -0.13627678113458103,
+     -2.910099791785804
+    ]
+   },
+   "closing_heading": 1.8022891885988859,
+   "action_id": "57d51d7efe41795411cbf1079c0ccf8b69859572ac4a0de35dfaee64a29f234b",
+   "rollout": 9,
+   "perturbation_id": "4c789afd8acb572684f7959667b3f184cc5f80adc6ae7d17e9728895c4437385",
+   "v2": {
+    "y": 0,
+    "flags": [
+     "dropped",
+     "grasp_miss"
+    ],
+    "trace_id": "dbbde792d09af4b09a4d2737749cd66131a100e00f5e10d3ca04f73794cf35c2",
+    "final_state_id": "175d251ffad8a582bb7e9d859f3daf6d0a079190af19eaf140d6297683de87ea"
+   },
+   "v3": {
+    "y": 1,
+    "flags": []
+   }
+  },
+  {
+   "unit_id": "sp1-d1-focused_grasp-0000004/r21/a1",
+   "snapshot": "sp1-d1-focused_grasp-0000004.snapshot",
+   "snapshot_sha256": "84674f4e37b2c579fb9da4ba7f126e08c38ea395e1efadfdde0034b0a983fdad",
+   "count": 1,
+   "layout": {
+    "distractor_0": [
+     -0.008477762403178987,
+     -0.10844552356126014,
+     -2.68068232997344
+    ],
+    "target": [
+     -0.05778502609648515,
+     -0.13627678113458103,
+     -2.910099791785804
+    ]
+   },
+   "closing_heading": 1.8022891885988859,
+   "action_id": "57d51d7efe41795411cbf1079c0ccf8b69859572ac4a0de35dfaee64a29f234b",
+   "rollout": 21,
+   "perturbation_id": "42867e05723e0e4c1af59d1c7187648c2dc3e51abfdd372ec44b4299d6b67bb4",
+   "v2": {
+    "y": 0,
+    "flags": [
+     "dropped"
+    ],
+    "trace_id": "37aade2040f5b34e1196f9c831cdda94c2d52dd130cde7da4f8ba6495d6f111b",
+    "final_state_id": "72fbf69fd17d7f6c3630ef638dc404280977ac329b8d3f74434e5ed2ebb9860f"
+   },
+   "v3": {
+    "y": 1,
+    "flags": []
+   }
+  },
+  {
+   "unit_id": "sp1-d1-focused_grasp-0000004/r24/a1",
+   "snapshot": "sp1-d1-focused_grasp-0000004.snapshot",
+   "snapshot_sha256": "84674f4e37b2c579fb9da4ba7f126e08c38ea395e1efadfdde0034b0a983fdad",
+   "count": 1,
+   "layout": {
+    "distractor_0": [
+     -0.008477762403178987,
+     -0.10844552356126014,
+     -2.68068232997344
+    ],
+    "target": [
+     -0.05778502609648515,
+     -0.13627678113458103,
+     -2.910099791785804
+    ]
+   },
+   "closing_heading": 1.8022891885988859,
+   "action_id": "57d51d7efe41795411cbf1079c0ccf8b69859572ac4a0de35dfaee64a29f234b",
+   "rollout": 24,
+   "perturbation_id": "6901e48566c5deb17a1e7a96c9793cff188f859b725b13363815aec478737154",
+   "v2": {
+    "y": 0,
+    "flags": [
+     "dropped",
+     "grasp_miss"
+    ],
+    "trace_id": "3605fb8e805795a7bd63c3d537c8cd6df446fe9c50e7b026e5cf871861694d3f",
+    "final_state_id": "aac059497d9e019855b54c5e2ffbdd94de3f3ae6fcc4ae17820cbb738f7eb988"
+   },
+   "v3": {
+    "y": 1,
+    "flags": []
+   }
+  },
+  {
+   "unit_id": "sp1-d1-focused_grasp-0000004/r35/a1",
+   "snapshot": "sp1-d1-focused_grasp-0000004.snapshot",
+   "snapshot_sha256": "84674f4e37b2c579fb9da4ba7f126e08c38ea395e1efadfdde0034b0a983fdad",
+   "count": 1,
+   "layout": {
+    "distractor_0": [
+     -0.008477762403178987,
+     -0.10844552356126014,
+     -2.68068232997344
+    ],
+    "target": [
+     -0.05778502609648515,
+     -0.13627678113458103,
+     -2.910099791785804
+    ]
+   },
+   "closing_heading": 1.8022891885988859,
+   "action_id": "57d51d7efe41795411cbf1079c0ccf8b69859572ac4a0de35dfaee64a29f234b",
+   "rollout": 35,
+   "perturbation_id": "0d861566bedc905d3652ed9f362bb920e197df9dbbd9ff39e1b24b6865a7ed14",
+   "v2": {
+    "y": 0,
+    "flags": [
+     "dropped",
+     "grasp_miss"
+    ],
+    "trace_id": "160622cdc25106d7eaa792e96029e6c69d3678af369bbd821a1a28123dadf997",
+    "final_state_id": "08efcf25cab4b481246618c048883d8a935b4002cc5a6ec173edffd36f81c4bf"
+   },
+   "v3": {
+    "y": 1,
+    "flags": []
+   }
+  },
+  {
+   "unit_id": "sp1-d1-focused_grasp-0000004/r46/a1",
+   "snapshot": "sp1-d1-focused_grasp-0000004.snapshot",
+   "snapshot_sha256": "84674f4e37b2c579fb9da4ba7f126e08c38ea395e1efadfdde0034b0a983fdad",
+   "count": 1,
+   "layout": {
+    "distractor_0": [
+     -0.008477762403178987,
+     -0.10844552356126014,
+     -2.68068232997344
+    ],
+    "target": [
+     -0.05778502609648515,
+     -0.13627678113458103,
+     -2.910099791785804
+    ]
+   },
+   "closing_heading": 1.8022891885988859,
+   "action_id": "57d51d7efe41795411cbf1079c0ccf8b69859572ac4a0de35dfaee64a29f234b",
+   "rollout": 46,
+   "perturbation_id": "ad61e2086246769932942e894b422f981bcf0c54bee3802087bcd9654d4894fc",
+   "v2": {
+    "y": 1,
+    "flags": [],
+    "trace_id": "5ae47c9df26df67809cb933ca9428f6930043d87397dcc3daf947c2d05fb43f3",
+    "final_state_id": "2d14f8bcf1dd96aa9d4be96c08fdc557ae61b769ffabae32dab2011527c481f5"
+   },
+   "v3": {
+    "y": 1,
+    "flags": []
+   }
+  },
+  {
+   "unit_id": "sp1-d4-focused_grasp-0000010/r27/a0",
+   "snapshot": "sp1-d4-focused_grasp-0000010.snapshot",
+   "snapshot_sha256": "35b41ab07a3f59680124709f672a99243cb388ad7b7fb967ae9c9463f0183166",
+   "count": 4,
+   "layout": {
+    "distractor_0": [
+     -0.03168708843053997,
+     -0.14021756036053734,
+     1.675667138026312
+    ],
+    "distractor_1": [
+     0.21615683014500792,
+     0.17644304097478355,
+     0.4733962503855107
+    ],
+    "distractor_2": [
+     0.14517766571189805,
+     0.04934804395475231,
+     -1.3873689021630256
+    ],
+    "distractor_3": [
+     0.11448772962582313,
+     -0.08036658193701832,
+     0.21475755464226376
+    ],
+    "target": [
+     -0.016360660335922733,
+     -0.06451097435614997,
+     1.6226167320922977
+    ]
+   },
+   "closing_heading": 0.05182040529740117,
+   "action_id": "809c929a3765622140255b4d958f2af4aa2454184cfe8965ff1a4c63d0f8fdfd",
+   "rollout": 27,
+   "perturbation_id": "1decd1c3baf3c77d30d635cc9abbeac78e7c4e6a54a8c62059283ad91ec23ef5",
+   "v2": {
+    "y": 1,
+    "flags": [
+     "collision_object"
+    ],
+    "trace_id": "dd8c16874c13cd285f74032f068019790a1b75cd0019d1ec09e61598c20ff618",
+    "final_state_id": "e9ba404c9d07cb08a99d2bfd3a8af3e3d7625f6007e0ddedb0e380c106496af8"
+   },
+   "v3": {
+    "y": 1,
+    "flags": [
+     "collision_object"
+    ]
+   }
+  },
+  {
+   "unit_id": "sp1-d3-focused_grasp-0000003/r17/a0",
+   "snapshot": "sp1-d3-focused_grasp-0000003.snapshot",
+   "snapshot_sha256": "0064dfc1ce7bf21a7f37c3fff3f9bb2b76e198a7bd51771282f3f95397c51a07",
+   "count": 3,
+   "layout": {
+    "distractor_0": [
+     -0.0903256840933019,
+     -0.06629753237681651,
+     -1.137697812536349
+    ],
+    "distractor_1": [
+     -0.11001030508859436,
+     0.019577906053967337,
+     -0.9006969959781341
+    ],
+    "distractor_2": [
+     -0.04898630695856768,
+     -0.17203250653599805,
+     2.607585537936818
+    ],
+    "target": [
+     -0.04409256424363155,
+     -0.01685102359200988,
+     -0.9098221811582698
+    ]
+   },
+   "closing_heading": 0.6609741456366267,
+   "action_id": "b252093f0d8927d6501fbde2ef9b4471103c4a193372f6473f9d6f4229b658a8",
+   "rollout": 17,
+   "perturbation_id": "71e631557d023c544c26141c5fbec469080d8430169194def33fef6ff9877e7a",
+   "v2": {
+    "y": 0,
+    "flags": [
+     "collision_object",
+     "com_outside_base",
+     "displaced",
+     "grasp_miss",
+     "grasp_timeout",
+     "placement_failure",
+     "toppled"
+    ],
+    "trace_id": "56f927a2af6b43b9da0021acf56e1a944072900b592d1b9f6d05ba8320b14623",
+    "final_state_id": "1b7afa8445bcf75bbc04723f93f0beaba73a5a0d3ed14cc71fdde542012fa804"
+   },
+   "v3": {
+    "y": 0,
+    "flags": [
+     "collision_object",
+     "com_outside_base",
+     "displaced",
+     "grasp_miss",
+     "grasp_timeout",
+     "placement_failure",
+     "toppled"
+    ]
+   }
+  }
+ ]
+}

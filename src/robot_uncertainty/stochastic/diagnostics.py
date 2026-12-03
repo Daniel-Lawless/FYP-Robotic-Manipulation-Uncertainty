@@ -1,16 +1,19 @@
 """Compact per-execution evidence read from an R4 record. Nothing here changes a label: the
 outcome (y, failure stage, flags) is R4's, copied; everything else is a diagnostic.
 
-HELD_RADIUS. pick_place judges "held" from StepMonitor's per-control-step reads of the
-target body's xpos and the grip site's site_xpos (derived arrays, which describe the
-configuration the step's last substep started from). The R4 trace records site_xpos as
-control eef_pos, and the substep stream records qpos after every substep; for a free body
-xpos is its free joint's position, so the xpos read after control step k is the qpos
-sampled after step k's second-to-last substep. Both are reconstructed exactly, and every
-execution checks the reconstruction against the record's own decisions: the grasp-end
-pose (bit-equal to GraspResult.object_final and eef_final), grasp.success, dropped and
-max_slip, each recomputed with the source's own arithmetic. A mismatch is reported (anomaly
-held_reconstruction_mismatch), never repaired.
+The held criterion (outcome rules 3, primitives.HELD_SLIP). top_grasp and pick_place judge
+"held" from per-control-step reads of the target body's xpos, the grip site's site_xpos and
+site_xmat (derived arrays, which describe the configuration the step's last substep started
+from) and the contact list (built by that substep). The R4 trace records site_xpos and
+site_xmat as control eef_pos and eef_rot, every substep's contact geom pairs, and qpos after
+every substep; for a free body xpos is its free joint's position, so the xpos read after
+control step k is the qpos sampled after step k's second-to-last substep, and the contact
+list read then is step k's last substep's. All are reconstructed exactly, and every execution
+checks the reconstruction against the record's own decisions: the grasp-end pose (bit-equal
+to GraspResult.object_final and eef_final), grasp.success, dropped, drop_phase and max_slip,
+each recomputed with the primitives' own functions (held_criterion). A mismatch is reported
+(anomaly held_reconstruction_mismatch), never repaired. The proximity of the grasp point to
+the grip site (HELD_RADIUS) is reported as a diagnostic only.
 
 Measured quantities and proxies are named as such in the output. "Proxy" marks a quantity
 derived by a rule declared here (e.g. carry_height_retained), not by the simulator.
@@ -29,7 +32,7 @@ from robot_uncertainty.sim.pick_place import HELD_RADIUS
 
 MIN_LIFT = inspect.signature(primitives.top_grasp).parameters["min_lift"].default
 MIN_FINGER_GAP = 0.005  # top_grasp's finger_gap > 0.005 (primitives.top_grasp)
-NEAR_THRESHOLD = 0.9 * HELD_RADIUS  # carried distance within 10% of the criterion
+NEAR_THRESHOLD = 0.9 * HELD_RADIUS  # carried proximity within 10% of the radius (diagnostic)
 JOINT_PROXIMITY = 0.05  # rad: a joint within this of a limit is flagged
 SHOVE_INSPECT = 0.010  # m: a success that moved a distractor further is flagged for inspection
 SCENE_DIAGNOSTIC_FLAGS = ("unresolved_pose", "unsettled", "com_outside_base")
@@ -102,7 +105,88 @@ def phase_rows(outcome: replay.ReplayOutcome) -> list[str]:
     return [name for name, _, steps, *_ in outcome.phases for _ in range(steps)]
 
 
-def held_radius(record: replay.ReplayRecord, leaf: dict) -> dict:
+def held_criterion(
+    phase_of: list[str],
+    xpos: np.ndarray,
+    eef_pos: np.ndarray,
+    eef_rot: np.ndarray,
+    bilateral: np.ndarray,
+    external: np.ndarray,
+    leaf: dict,
+) -> dict:
+    """top_grasp's success check and pick_place's drop check under the held criterion, from
+    per-control-step reads (index i: after control step i + 1): the target's xpos, the grip
+    site's position and rotation (3 x 3), and whether the endpoint contact list has the target
+    clamped by both fingers (bilateral) and touching anything outside the robot (external).
+    Uses the primitives' own functions, so a faithful reconstruction is bit-exact."""
+    out: dict = {}
+    executed = bool(leaf["result.grasp.close_executed"])
+    close = [i for i, p in enumerate(phase_of) if p == "close"]
+    g = leaf["result.grasp.control_steps"] - 1  # the grasp's last control step
+    lift = leaf["result.grasp.object_final"][2] - leaf["result.grasp.object_start"][2]
+    grasp = {
+        "close_executed": executed,
+        "lift_ok": bool(lift >= MIN_LIFT),
+        "gap_ok": bool(leaf["result.grasp.finger_gap"] > MIN_FINGER_GAP),
+        "bilateral": None,
+        "external": None,
+        "slip_m": None,
+        "success": False,
+    }
+    if executed and close:
+        c = close[-1]
+        reference = primitives.grip_frame_position(xpos[c], eef_pos[c], eef_rot[c])
+        final = primitives.grip_frame_position(
+            leaf["result.grasp.object_final"], leaf["result.grasp.eef_final"], eef_rot[g]
+        )
+        slip = primitives.held_slip(final, reference)
+        grasp.update(bilateral=bool(bilateral[g]), external=bool(external[g]), slip_m=slip)
+        grasp["success"] = bool(
+            grasp["lift_ok"]
+            and grasp["gap_ok"]
+            and primitives.held_at_grasp(grasp["bilateral"], grasp["external"], slip)
+        )
+    out["grasp"] = grasp
+    carried = [i for i, p in enumerate(phase_of) if p in ("carry", "lower")]
+    local = [
+        primitives.grip_frame_position(xpos[i], eef_pos[i], eef_rot[i])
+        for i in range(len(phase_of))
+    ]
+    slips, lost = primitives.transport_losses(local, bilateral, carried)
+    out["transport"] = {
+        "carried_steps": len(carried),
+        "max_slip_m": float(max(slips, default=0.0)),
+        "lost_steps": len(lost),
+        "lost_to_slip": sum(primitives.slipped(s) for s in slips),
+        "lost_to_contact": sum(not bilateral[i] for i in carried),
+        "dropped": bool(lost),
+        "drop_phase": phase_of[lost[0]] if lost else "",
+    }
+    return out
+
+
+def _endpoint_contacts(record: replay.ReplayRecord, limits: dict, steps: int):
+    """Per control step: (bilateral, external) of the target at the step's last substep."""
+    t = record.trace
+    sub, con = dict(t.substeps), dict(t.contacts)
+    grip = primitives.GripGeoms(
+        frozenset(limits["grip_left"]), frozenset(limits["grip_right"]),
+        frozenset(limits["grip_robot"]),
+    )  # fmt: skip
+    target = frozenset(limits["block_geoms"][record.action.target])
+    ends = np.cumsum(sub["ncon"])
+    starts = ends - sub["ncon"]
+    pairs = con["pairs"]
+    last = np.arange(1, steps + 1) * t.substeps_per_step - 1
+    flags = [
+        primitives.clamp_state(pairs[starts[k] : ends[k]].tolist(), target, grip) for k in last
+    ]
+    return np.array([f[0] for f in flags], bool), np.array([f[1] for f in flags], bool)
+
+
+def held_radius(record: replay.ReplayRecord, leaf: dict, limits: dict) -> dict:
+    """The held criterion reconstructed and checked (held_criterion), with the grasp point's
+    proximity to the grip site (HELD_RADIUS) as a diagnostic."""
     o, trace = record.outcome, record.trace
     ctrl, sub = dict(trace.control), dict(trace.substeps)
     per = trace.substeps_per_step
@@ -116,63 +200,59 @@ def held_radius(record: replay.ReplayRecord, leaf: dict) -> dict:
         and sub["qpos"].shape[0] == steps * per
         and np.array_equal(sub["control"][picks], np.arange(1, steps + 1))
     )
-    out: dict = {"criterion_m": HELD_RADIUS}
+    out: dict = {"criterion": "bilateral clamp, no external support, slip", "slip_limit_m":
+                 primitives.HELD_SLIP, "proximity_radius_m": HELD_RADIUS}  # fmt: skip
     if not usable:
         out["reconstruction"] = {"available": False}
         return out
     xpos = sub["qpos"][picks, at : at + 3]  # block xpos after control step i + 1
     eef = ctrl["eef_pos"][1:]  # site_xpos after control step i + 1
+    rot = ctrl["eef_rot"][1:].reshape(-1, 3, 3)  # site_xmat after control step i + 1
+    bilateral, external = _endpoint_contacts(record, limits, steps)
     h = leaf["result.grasp.grasp_height"]
-    offsets = xpos - eef  # pick_place: monitor block_positions - eef_positions
     grasp_rows = leaf["result.grasp.control_steps"]
-    object_start = leaf["result.grasp.object_start"]
-    object_final = leaf["result.grasp.object_final"]
-    eef_final = leaf["result.grasp.eef_final"]
-    finger_gap = leaf["result.grasp.finger_gap"]
-    close_executed = leaf["result.grasp.close_executed"]
-    # The grasp check, exactly as primitives.top_grasp computes it.
-    grasp_vector = object_final + [0.0, 0.0, h] - eef_final
-    grasp_distance = np.linalg.norm(grasp_vector)
-    lift = object_final[2] - object_start[2]
-    grasp_success = close_executed and (
-        lift >= MIN_LIFT and grasp_distance < 0.02 and finger_gap > MIN_FINGER_GAP
-    )
-    # The drop check and slip, exactly as pick_place computes them.
-    carried = [i for i, phase in enumerate(phase_of) if phase in ("carry", "lower")]
-    distances = [float(np.linalg.norm(offsets[i] + [0.0, 0.0, h])) for i in carried]
-    lost = [i for i, d in zip(carried, distances, strict=True) if d >= HELD_RADIUS]
-    slips = [np.linalg.norm(offsets[i] - offsets[carried[0] - 1]) for i in carried]
-    max_slip = float(max(slips, default=0.0))
+    found = held_criterion(phase_of, xpos, eef, rot, bilateral, external, leaf)
+    out.update(found)
     out["reconstruction"] = {
         "available": True,
         "grasp_end_exact": bool(
             grasp_rows >= 1
-            and np.array_equal(xpos[grasp_rows - 1], object_final)
-            and np.array_equal(eef[grasp_rows - 1], eef_final)
+            and np.array_equal(xpos[grasp_rows - 1], leaf["result.grasp.object_final"])
+            and np.array_equal(eef[grasp_rows - 1], leaf["result.grasp.eef_final"])
         ),
-        "grasp_success_reproduced": bool(grasp_success) == leaf["result.grasp.success"],
-        "dropped_reproduced": bool(lost) == o.dropped,
-        "max_slip_reproduced": max_slip == leaf["result.max_slip"],
+        "grasp_success_reproduced": found["grasp"]["success"] == leaf["result.grasp.success"],
+        "dropped_reproduced": found["transport"]["dropped"] == o.dropped
+        and found["transport"]["drop_phase"] == o.drop_phase,
+        "max_slip_reproduced": found["transport"]["max_slip_m"] == leaf["result.max_slip"],
     }
     out["reconstruction"]["exact"] = all(out["reconstruction"].values())
+    # Proximity diagnostics (not criteria): the grasp point's distance from the grip site.
+    offsets = xpos - eef
+    object_start = leaf["result.grasp.object_start"]
+    grasp_vector = (
+        leaf["result.grasp.object_final"] + [0.0, 0.0, h] - leaf["result.grasp.eef_final"]
+    )
     close = [i for i, p in enumerate(phase_of) if p == "close"]
     if close:
         out["at_close"] = _vector(offsets[close[-1]] + [0.0, 0.0, h])
     out["grasp_check"] = {
         **_vector(grasp_vector),
-        "lift_mm": 1000 * float(lift),
-        "finger_gap_mm": 1000 * float(finger_gap),
-        "close_executed": bool(close_executed),
+        "lift_mm": 1000 * float(leaf["result.grasp.object_final"][2] - object_start[2]),
+        "finger_gap_mm": 1000 * float(leaf["result.grasp.finger_gap"]),
+        "close_executed": bool(leaf["result.grasp.close_executed"]),
     }
-    out["max_slip_mm"] = 1000 * max_slip
+    out["max_slip_mm"] = 1000 * found["transport"]["max_slip_m"]
+    carried = [i for i, phase in enumerate(phase_of) if phase in ("carry", "lower")]
     if carried:
+        distances = [float(np.linalg.norm(offsets[i] + [0.0, 0.0, h])) for i in carried]
+        beyond = [i for i, d in zip(carried, distances, strict=True) if d >= HELD_RADIUS]
         k = int(np.argmax(distances))
         i = carried[k]
         out["carried"] = {
             "rows": len(carried),
             "max": {**_vector(offsets[i] + [0.0, 0.0, h]), "phase": phase_of[i]},
-            "crossings": len(lost),
-            "first_crossing_phase": phase_of[lost[0]] if lost else None,
+            "crossings": len(beyond),  # proximity rows at or beyond HELD_RADIUS (diagnostic)
+            "first_crossing_phase": phase_of[beyond[0]] if beyond else None,
             "near_threshold_rows": int(sum(d >= NEAR_THRESHOLD for d in distances)),
             "margin_mm": 1000 * (HELD_RADIUS - max(distances)),
         }
@@ -293,7 +373,7 @@ def summarize(record: replay.ReplayRecord, limits: dict) -> dict:
     """The diagnostics of a complete record (outcome copied from R4), and its anomaly codes."""
     o = record.outcome
     leaf = leaves(o)
-    held = held_radius(record, leaf)
+    held = held_radius(record, leaf, limits)
     wrist = wrist_controller(record, limits)
     contacts = gripper_contacts(leaf, o)
     sc = scene(leaf)
@@ -313,16 +393,11 @@ def summarize(record: replay.ReplayRecord, limits: dict) -> dict:
     rec = held.get("reconstruction", {})
     if not rec.get("exact", False):
         anomalies.append("held_reconstruction_mismatch")
-    gc = held.get("grasp_check")
-    if (
-        gc
-        and gc["close_executed"]
-        and not grasp["success"]
-        and gc["lift_mm"] >= 1000 * MIN_LIFT
-        and gc["finger_gap_mm"] > 1000 * MIN_FINGER_GAP
-        and gc["distance_mm"] >= 1000 * HELD_RADIUS
-    ):
-        anomalies.append("held_criterion_grasp")  # failed only by the 2 cm criterion
+    hg = held.get("grasp")
+    if hg and hg["close_executed"] and hg["lift_ok"] and hg["gap_ok"] and not grasp["success"]:
+        # Lifted with the fingers apart, yet not held: no bilateral clamp, external support
+        # or relative slip (the held criterion's own clauses).
+        anomalies.append("held_criterion_grasp")
     carried = held.get("carried", {})
     if (
         o.dropped
@@ -332,7 +407,8 @@ def summarize(record: replay.ReplayRecord, limits: dict) -> dict:
         anomalies.append("held_criterion_drop")  # "dropped" yet lifted and in finger contact
     if sc["target_placement_proxy"] and (not grasp["success"] or o.dropped):
         anomalies.append("placement_proxy_despite_grasp_or_drop")
-    if carried and not o.dropped and carried["max"]["distance_mm"] >= 1000 * NEAR_THRESHOLD:
+    if carried and carried["max"]["distance_mm"] >= 1000 * NEAR_THRESHOLD:
+        # Proximity diagnostic: an off-centre grasp near or beyond HELD_RADIUS (not a failure).
         anomalies.append("held_near_threshold")
     if o.y == 1 and any(flags.get(f) for f in SCENE_DIAGNOSTIC_FLAGS):
         anomalies.append("success_scene_diagnostic")

@@ -27,10 +27,16 @@ from robot_uncertainty.sim.perturbation import ExecutionPerturbation
 from robot_uncertainty.sim.primitives import (
     GRIPPER_CLOSED,
     GRIPPER_OPEN,
+    HELD_SLIP,  # noqa: F401 (re-exported: the held criterion's slip limit)
     GraspResult,
     OSCArm,
     PhaseResult,
+    clamp_state,
+    contact_pairs,
+    grip_frame_position,
+    grip_geoms,
     top_down_rotation,
+    transport_losses,
 )
 from robot_uncertainty.sim.scene import BlockSpec
 from robot_uncertainty.sim.tabletop import TabletopEnv, grasp_block_from_above
@@ -39,11 +45,12 @@ from robot_uncertainty.sim.tabletop import TabletopEnv, grasp_block_from_above
 # site along the approach axis: 9.2 mm, measured from the robosuite 1.5.2 model like
 # primitives.PALM_DEPTH, and checked by tests/sim/test_pick_place.py.
 FINGERTIP_DEPTH = 0.0092
-# A block is held while its grasp point stays this close to the grip site (the same
-# criterion as top_grasp's success check). It is a declared criterion, not a physical
-# one: with an off-centre grasp (an Option C perturbation, see pick_and_place) the grasp
-# point starts away from the grip site by up to the planar offset, so a block can be
-# lifted and carried firmly yet fail the grasp check or count as dropped.
+# Proximity of the target's grasp point to the grip site. Under outcome rules 2 it decided
+# top_grasp's success check and the drop check; under rules 3 (primitives.HELD_SLIP: bilateral
+# clamp, no external support, relative slip) it decides neither, because an off-centre grasp
+# (an Option C perturbation, see pick_and_place) that holds the block firmly leaves the grasp
+# point up to the offset away. It remains a diagnostic, and the near_grip term of the final
+# endpoint's holding assessment (assess_holding), which the drop and grasp checks never read.
 HELD_RADIUS = 0.02
 
 # Roles that are fixed parts of the scene (ContactEvent.kind "environment").
@@ -204,9 +211,11 @@ _UNSET = object()
 class StepMonitor:
     """Records contacts and poses inside a with block, in two separate streams.
 
-    Endpoint stream, after every env.step (one control step): the contact pairs and the
-    target's and grip site's positions (pairs, block_positions, eef_positions), the
-    deepest penetration, every block's position and orientation (poses[name], one
+    Endpoint stream, after every env.step (one control step): the contact pairs, the
+    target's and grip site's positions and the grip site's rotation (pairs,
+    block_positions, eef_positions, eef_rotations), whether the target is clamped between
+    both fingers (bilateral; primitives.clamp_state on the contact list), the deepest
+    penetration, every block's position and orientation (poses[name], one
     (position, wxyz quaternion) per step, from xpos/xquat) and each contact pair's total
     normal force (forces, one {pair: N} per step). After env.step, the contact list,
     xpos and xquat describe the configuration at the start of its last physics substep.
@@ -236,9 +245,15 @@ class StepMonitor:
         self.roles = [geom_role(model, g, blocks) for g in range(model.ngeom)]
         self.body = env.block_body_ids[target]
         self.site = env.robots[0].eef_site_id["right"]
+        self.grip = grip_geoms(env)
+        self.target_geoms = frozenset(
+            int(model.geom(g).id) for g in env.blocks[target].contact_geoms
+        )
         self.pairs: list[frozenset[tuple[str, str]]] = []
         self.block_positions: list[np.ndarray] = []
         self.eef_positions: list[np.ndarray] = []
+        self.eef_rotations: list[np.ndarray] = []
+        self.bilateral: list[bool] = []
         self.penetration = 0.0
         self.forces: list[dict[tuple[str, str], float]] = []
         self.poses: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {n: [] for n in env.blocks}
@@ -337,6 +352,8 @@ class StepMonitor:
         self.forces.append(forces)
         self.block_positions.append(data.xpos[self.body].copy())
         self.eef_positions.append(data.site_xpos[self.site].copy())
+        self.eef_rotations.append(data.site_xmat[self.site].reshape(3, 3).copy())
+        self.bilateral.append(clamp_state(contact_pairs(data), self.target_geoms, self.grip)[0])
         for name, poses in self.poses.items():
             body = self.env.block_body_ids[name]
             poses.append((data.xpos[body].copy(), data.xquat[body].copy()))
@@ -591,8 +608,9 @@ def pick_and_place(
     there and the block's centre, not the grip site, is aimed at the goal; their
     orientation is the commanded grasp yaw (grasp.target_yaw), the perturbed one. Its
     consequences are judged like any other attempt's: a grasp check or drop check that
-    fails only by the HELD_RADIUS criterion (a declared-criterion failure), a physical
-    miss or drop, and a manipulation failure are all labelled outcomes with y = 0;
+    fails the held criterion (primitives.HELD_SLIP: an off-centre grasp that holds firmly
+    passes it; the HELD_RADIUS proximity is diagnostic only), a physical miss or drop, and
+    a manipulation failure are all labelled outcomes with y = 0;
     an exception or an incomplete trace is a technical failure and is never labelled
     (replay.execute_from_snapshot).
 
@@ -707,16 +725,18 @@ def pick_and_place(
     phase_of = [p.name for p in phases for _ in range(p.steps)]
     assert len(phase_of) == len(monitor.pairs)
 
-    # Drops and slip: the block's position relative to the grip site while it is carried
-    # and lowered, against its position there at the end of the grasp.
-    offsets = np.array(monitor.block_positions) - np.array(monitor.eef_positions)
+    # Drops and slip (the held criterion, primitives.HELD_SLIP): while the block is carried
+    # and lowered it is lost at a step whose endpoint finds it not clamped between both
+    # fingers, or moved HELD_SLIP or more in the grip-site frame from its position there at
+    # the end of the grasp. Evaluation only: computed after the motion.
     carried = [i for i, phase in enumerate(phase_of) if phase in ("carry", "lower")]
-    lost = [
-        i
-        for i in carried
-        if np.linalg.norm(offsets[i] + [0.0, 0.0, grasp.grasp_height]) >= HELD_RADIUS
+    local = [
+        grip_frame_position(b, e, r)
+        for b, e, r in zip(
+            monitor.block_positions, monitor.eef_positions, monitor.eef_rotations, strict=True
+        )
     ]
-    slips = [np.linalg.norm(offsets[i] - offsets[carried[0] - 1]) for i in carried]
+    slips, lost = transport_losses(local, monitor.bilateral, carried)
     max_slip = float(max(slips, default=0.0))
 
     # Endpoint events: every contact pair at the control-step endpoints, per phase, in

@@ -2108,10 +2108,12 @@ def test_a_dense_perturbed_execution_round_trips() -> None:
 
 
 @pytest.mark.parametrize("offset", [0.012, 0.015])
-def test_held_radius_diagnostic_for_tangential_off_centre_grasps(solo, offset) -> None:
-    """Bounded diagnostic of the 2 cm held criterion with an off-centre grasp across the
-    closing axis, unobstructed. It checks that the labels follow the declared criteria and
-    reports what happened; it does not assume the grasp succeeds or the block drops."""
+def test_held_criterion_for_tangential_off_centre_grasps(solo, offset) -> None:
+    """Bounded diagnostic of an off-centre grasp across the closing axis, unobstructed. It
+    checks that the labels follow the held criterion (outcome rules 3: bilateral clamp, no
+    external support, grip-frame slip under primitives.HELD_SLIP), reconstructed exactly from
+    the trace, and reports the 2 cm proximity (HELD_RADIUS) as a diagnostic; it does not
+    assume the grasp succeeds or the block drops."""
     snapshot = prepare_decision(solo, scene_seed=1000)
     obs = restore_decision(solo, snapshot)
     grasp = legacy_equivalent(grasp_candidates(obs.object(TARGET)), obs.eef_yaw)
@@ -2160,10 +2162,17 @@ def test_held_radius_diagnostic_for_tangential_off_centre_grasps(solo, offset) -
         "failure_reason": o.failure_reason,
         "flags": [name for name, _ in o.flags],
     }
-    print("HELD_RADIUS diagnostic:", found)
-    # The labels follow the declared criteria, whatever happened physically.
+    from robot_uncertainty.stochastic import diagnostics
+    from robot_uncertainty.stochastic.run import env_limits
+
+    held = diagnostics.held_radius(record, diagnostics.leaves(o), env_limits(solo))
+    found["held_criterion"] = {k: held[k] for k in ("grasp", "transport")}
+    print("held criterion diagnostic:", found)
+    # The labels follow the held criterion, reconstructed exactly from the trace.
+    assert held["reconstruction"]["exact"]
+    assert found["grasp_success"] == held["grasp"]["success"]
     if not found["grasp_success"]:
         assert o.y == 0 and o.failure_stage == "grasp"
     elif carried.size:
-        assert o.dropped == bool(distance[carried].max() >= pick_place.HELD_RADIUS)
+        assert o.dropped == held["transport"]["dropped"]
     assert compare_replays(decode_replay(encode_replay(record)), record).approved
