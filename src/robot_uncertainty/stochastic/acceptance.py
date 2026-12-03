@@ -821,7 +821,7 @@ def _held_offsets(check, plan_dir: Path, out: Path) -> None:
     finally:
         env.close()
     check(
-        "HELD_RADIUS reconstruction exact under manual offsets up to 23 mm (reported, not judged)",
+        "held-criterion reconstruction exact, manual offsets up to 23 mm (reported, not judged)",
         all(r["reconstruction"]["exact"] for r in rows.values()),
         cases=rows,
     )
@@ -954,7 +954,7 @@ def run_acceptance(out: Path, study_plan_dir: Path, probe: Path | None, workers:
     )
     held = [e["held"]["reconstruction"] for e in executions if "held" in e]
     check(
-        "HELD_RADIUS reconstruction exact on every acceptance execution",
+        "held-criterion reconstruction exact on every acceptance execution",
         held and all(r["exact"] for r in held),
         evaluated=len(held),
     )

@@ -472,12 +472,12 @@ def review(r: dict) -> list[dict]:
             "met": d0["rate"] is not None and d0["rate"] >= 0.95,
         },
         {
-            "criterion": "HELD_RADIUS reconstruction exact on every execution",
+            "criterion": "held-criterion reconstruction exact on every execution",
             "value": f"{diag['held_reconstruction_exact']}/{diag['held_evaluated']}",
             "met": diag["held_reconstruction_exact"] == diag["held_evaluated"],
         },
         {
-            "criterion": "suspected HELD_RADIUS criterion failures (to examine)",
+            "criterion": "suspected held-criterion failures (to examine)",
             "value": {
                 k: diag["anomaly_counts"].get(k, 0)
                 for k in (

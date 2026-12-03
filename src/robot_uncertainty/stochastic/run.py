@@ -88,7 +88,7 @@ import traceback
 from collections import Counter, deque
 from pathlib import Path
 
-from robot_uncertainty.sim import decision, replay
+from robot_uncertainty.sim import decision, primitives, replay
 from robot_uncertainty.sim.actions import GraspAction
 from robot_uncertainty.stochastic import diagnostics, validate
 from robot_uncertainty.stochastic import plan as planning
@@ -242,6 +242,7 @@ def env_limits(env) -> dict:
     model = env.sim.model._model
     joints = [model.joint(j).id for j in robot.robot_joints]
     actuators = list(robot._ref_arm_joint_actuator_indexes)
+    grip = primitives.grip_geoms(env)
     return {
         "arm_qpos": [int(i) for i in robot._ref_joint_pos_indexes],
         "joint_lo": [float(model.jnt_range[j][0]) for j in joints],
@@ -249,6 +250,15 @@ def env_limits(env) -> dict:
         "arm_actuators": [int(i) for i in actuators],
         "ctrl_lo": [float(model.actuator_ctrlrange[a][0]) for a in actuators],
         "ctrl_hi": [float(model.actuator_ctrlrange[a][1]) for a in actuators],
+        # Geoms for the held criterion's reconstruction (primitives.grip_geoms, the
+        # primitive's own source), and every block's contact geoms.
+        "grip_left": sorted(grip.left),
+        "grip_right": sorted(grip.right),
+        "grip_robot": sorted(grip.robot),
+        "block_geoms": {
+            name: sorted(int(model.geom(g).id) for g in obj.contact_geoms)
+            for name, obj in env.blocks.items()
+        },
     }
 
 
