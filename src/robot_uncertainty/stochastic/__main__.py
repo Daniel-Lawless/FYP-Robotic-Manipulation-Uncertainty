@@ -20,6 +20,17 @@ OMP_NUM_THREADS=OPENBLAS_NUM_THREADS=MKL_NUM_THREADS=1).
               the bounded physical acceptance of durable recovery only (diagnostic)
   acceptance-stage-b --out DIR [--workers W]
               one bounded physical check of the Stage B worker path (diagnostic plan)
+
+Development datasets (stochastic_relational_dataset/v1, devplan.py and devset.py):
+  dev-plan        --out PLAN_DIR --config {m3_dev_v1,m3_dev_v1_acceptance}
+                  --predecessor NAME=FILE ...   plan, admit and freeze (simulator)
+  dev-verify-plan --plan PLAN_DIR [--rebuild N] verify; N > 0 rebuilds N roots per count
+  run --stage D --plan PLAN_DIR --run RUN_DIR --workers W [--diagnostic]
+                  execute the plan's development stage (resume as above)
+  dev-assemble    --plan PLAN_DIR --run RUN_DIR --out BUNDLE_DIR [--diagnostic]
+                  assemble and finalise a bundle from the complete, validated run
+  dev-validate    --bundle BUNDLE_DIR [--plan PLAN_DIR --run RUN_DIR]
+                  validate the bundle (fully, against the plan and run, when given)
 """
 
 from __future__ import annotations
@@ -58,7 +69,7 @@ def main(argv=None) -> int:
     a.add_argument("--run", type=Path, required=True)
     a.add_argument("--workers", type=int, required=True)
     a.add_argument("--diagnostic", action="store_true")
-    a.add_argument("--stage", choices=("A", "B"), default="A")
+    a.add_argument("--stage", choices=("A", "B", "D"), default="A")
     a.add_argument("--stage-a", type=Path)
     a.add_argument("--create-only", action="store_true")
     a = sub.add_parser("resume")
@@ -83,6 +94,22 @@ def main(argv=None) -> int:
     a = sub.add_parser("acceptance-stage-b")
     a.add_argument("--out", type=Path, required=True)
     a.add_argument("--workers", type=int, default=2)
+    a = sub.add_parser("dev-plan")
+    a.add_argument("--out", type=Path, required=True)
+    a.add_argument("--config", required=True)
+    a.add_argument("--predecessor", action="append", default=[], metavar="NAME=FILE")
+    a = sub.add_parser("dev-verify-plan")
+    a.add_argument("--plan", type=Path, required=True)
+    a.add_argument("--rebuild", type=int, default=0)
+    a = sub.add_parser("dev-assemble")
+    a.add_argument("--plan", type=Path, required=True)
+    a.add_argument("--run", type=Path, required=True)
+    a.add_argument("--out", type=Path, required=True)
+    a.add_argument("--diagnostic", action="store_true")
+    a = sub.add_parser("dev-validate")
+    a.add_argument("--bundle", type=Path, required=True)
+    a.add_argument("--plan", type=Path)
+    a.add_argument("--run", type=Path)
     args = parser.parse_args(argv)
 
     if args.command == "plan":
@@ -104,8 +131,9 @@ def main(argv=None) -> int:
         from robot_uncertainty.stochastic import run as running
 
         run_dir = _outside_repo(args.run)
+        verified = None  # resume verifies the plan completely
         if args.command == "run":
-            run = running.create_run(
+            run, verified = running.create_run_verified(
                 args.plan,
                 run_dir,
                 "diagnostic" if args.diagnostic else "scientific",
@@ -119,7 +147,7 @@ def main(argv=None) -> int:
                 if run["stage"] == "B":
                     print(json.dumps(run["compatibility"], indent=1))
                 return 0
-        out = running.execute(run_dir, args.workers)
+        out = running.execute(run_dir, args.workers, verified=verified)
         print(json.dumps({k: v for k, v in out.items() if k != "results"}, indent=1))
         if not out["complete"]:
             print("NOT a complete experiment (stopped or incomplete); review, then resume")
@@ -150,6 +178,45 @@ def main(argv=None) -> int:
         )
         print(json.dumps({k: v["passed"] for k, v in result["checks"].items()}, indent=1))
         return 0 if result["passed"] else 1
+    elif args.command == "dev-plan":
+        from robot_uncertainty.stochastic import devplan
+
+        if args.config not in devplan.SPECS:
+            raise SystemExit(f"unknown configuration {args.config}: {sorted(devplan.SPECS)}")
+        paths = dict(x.split("=", 1) for x in args.predecessor)
+        sha = devplan.write_plan(
+            _outside_repo(args.out),
+            devplan.SPECS[args.config],
+            {k: Path(v) for k, v in paths.items()},
+        )
+        print(f"development plan frozen: sha256 {sha}")
+    elif args.command == "dev-verify-plan":
+        from robot_uncertainty.stochastic import devplan
+
+        plan, sha = devplan.verify_plan(args.plan, rebuild=args.rebuild)
+        print(
+            f"development plan verifies: sha256 {sha}, {len(plan['roots'])} roots, "
+            f"{len(plan['inadmissible'])} inadmissible, {len(plan['exclusions'])} exclusions"
+        )
+    elif args.command == "dev-assemble":
+        from robot_uncertainty.stochastic import devset
+
+        bindings = devset.assemble(
+            args.plan, args.run, _outside_repo(args.out), diagnostic=args.diagnostic
+        )
+        keys = ("study", "diagnostic", "plan_sha256", "run_id", "implementation_id")
+        print(json.dumps({k: bindings[k] for k in keys}, indent=1))
+    elif args.command == "dev-validate":
+        from robot_uncertainty.stochastic import devset
+
+        if (args.plan is None) != (args.run is None):
+            raise SystemExit("--plan and --run go together")
+        if args.plan is None:
+            out = devset.check_bundle(args.bundle)
+            print(f"bundle validates on its own: {len(out['rows']['examples'])} examples")
+        else:
+            out = devset.validate_bundle(args.bundle, args.plan, args.run)
+            print(f"bundle validates fully against its plan and run: {out['examples']} examples")
     elif args.command == "acceptance-stage-b":
         from robot_uncertainty.stochastic import acceptance
 

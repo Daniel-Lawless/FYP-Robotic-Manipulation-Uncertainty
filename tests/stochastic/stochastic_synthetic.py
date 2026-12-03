@@ -294,6 +294,8 @@ def _substitutions(plan, run, script):
         (validate, "decode", decode),
         (validate, "compare", compare),
         (running, "load_run", lambda run_dir: (run, plan)),
+        # the seam execute and aggregate use (load_run plus the in-invocation verification)
+        (running, "load_run_verified", lambda run_dir, verified=None: (run, plan, None)),
         (
             running,
             "_prepare",
@@ -318,7 +320,7 @@ def install_stages(monkeypatch, plan, script):
     synthetic. plan is the plan itself (never a stage view)."""
     by_id = {r["root_id"]: r for r in plan["roots"]}
     for obj, name, value in _substitutions(plan, None, script):
-        if name not in ("load_run", "_prepare"):
+        if name not in ("load_run", "load_run_verified", "_prepare"):
             monkeypatch.setattr(obj, name, value)
     monkeypatch.setattr(planning, "verify_plan", lambda plan_dir, **kw: (plan, PLAN_SHA))
     monkeypatch.setattr(planning, "load_plan", lambda plan_dir: (plan, PLAN_SHA))

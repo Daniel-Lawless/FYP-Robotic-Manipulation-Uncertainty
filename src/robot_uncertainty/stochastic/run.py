@@ -1,5 +1,9 @@
-"""Stage A and Stage B execution: every planned execution (attempt) through R4, one shard
-per root. A run executes one stage (validate.py defines both); Stage B is a separate run
+"""Stage A, Stage B and development (stage D) execution: every planned execution (attempt)
+through R4, one shard per root. A development dataset's plan (devplan.py) defines its own
+single stage D (one shared draw of both actions per root, audit roots and predetermined
+repeats, no references); it runs through exactly the machinery below, with its technical
+halt bound to its schedule (validate.technical_halt) and an implementation preflight before
+every dispatch. A run executes one stage (validate.py defines both); Stage B is a separate run
 directory, created only from a validated Stage A run whose identities and aggregate it
 binds in run.json, with its frozen stage definition (stage.json, hash in run.json). Stage A
 evidence is never copied into, imported by or written from a Stage B run, and no run or
@@ -86,11 +90,13 @@ import sys
 import time
 import traceback
 from collections import Counter, deque
+from dataclasses import dataclass
 from pathlib import Path
 
+from robot_uncertainty.dataset.files import list_files
 from robot_uncertainty.sim import decision, primitives, replay
 from robot_uncertainty.sim.actions import GraspAction
-from robot_uncertainty.stochastic import diagnostics, validate
+from robot_uncertainty.stochastic import devplan, diagnostics, validate
 from robot_uncertainty.stochastic import plan as planning
 from robot_uncertainty.stochastic.validate import (  # noqa: F401  (re-exported)
     ANOMALY_CAP,
@@ -105,7 +111,7 @@ from robot_uncertainty.stochastic.validate import (  # noqa: F401  (re-exported)
     schedule,
 )
 
-STAGES = ("A", "B")
+STAGES = validate.STAGES
 STAGE_FILE = "stage.json"
 MODES = ("scientific", "diagnostic")
 FATAL_TYPES = (
@@ -233,7 +239,7 @@ def _plan(task: dict) -> dict:
             if planning.sha256_bytes(data) != task["stage_sha256"]:
                 raise _Fatal("the stage definition is not the run's")
             plan = validate.stage_view(plan, json.loads(data))
-        _W["plan"] = (plan, key, {r["root_id"]: r for r in plan["roots"]})
+        _W["plan"] = (plan, key, validate.stage_index(plan))  # indexed once per plan view
     return _W["plan"][0]
 
 
@@ -289,16 +295,23 @@ def _run_one(env, snapshot, action, evaluation, perturbation):
 
 
 def make_task(
-    run_dir: Path, run: dict, plan: dict, root_id: str, committed: list[dict], invocation: str
+    run_dir: Path,
+    run: dict,
+    plan: dict,
+    root_id: str,
+    committed: list[dict],
+    invocation: str,
+    index: validate.StageIndex | None = None,
 ) -> dict:
-    root = next(r for r in plan["roots"] if r["root_id"] == root_id)
+    idx = validate._index(plan, index)
+    root = idx.by_id[root_id]
     return {
         "plan_dir": run["plan_dir"],
         "plan_sha256": run["plan_sha256"],
         "run_dir": str(run_dir),
         "run_id": run["run_id"],
         "root_id": root_id,
-        "units_sha256": digest(root_units(plan, root)),
+        "units_sha256": digest(root_units(plan, root, idx)),
         "committed": len(committed),
         "committed_sha256": digest(committed),
         "implementation_id": run["implementation_id"],
@@ -419,9 +432,10 @@ def _worker_stats(started: float) -> dict:
 def _prepare(task: dict) -> dict:
     """The root's frozen inputs, each checked against the plan; the env for its count."""
     plan = _plan(task)
-    spec = planning.SPECS[plan["spec"]["study"]]
-    root = _W["plan"][2][task["root_id"]]
-    units = root_units(plan, root)
+    idx = _W["plan"][2]
+    spec = idx.spec
+    root = idx.by_id[task["root_id"]]
+    units = root_units(plan, root, idx)
     if digest(units) != task["units_sha256"]:
         raise _Fatal(f"{root['root_id']}: the unit schedule is not the run's")
     payload = (Path(task["plan_dir"]) / root["snapshot"]["file"]).read_bytes()
@@ -699,6 +713,69 @@ def _log(run_dir: Path, message: str) -> None:
         f.write(line + "\n")
 
 
+def verify_any_plan(plan_dir: Path) -> tuple[dict, str]:
+    """Verify a frozen plan of either kind: the stochastic master plan (plan.verify_plan)
+    or a development dataset's (devplan.verify_plan)."""
+    plan, _ = planning.load_plan(Path(plan_dir))
+    if devplan.is_dev_plan(plan):
+        return devplan.verify_plan(Path(plan_dir), log=lambda m: None)
+    return planning.verify_plan(Path(plan_dir), log=lambda m: None)
+
+
+@dataclass(frozen=True)
+class VerifiedPlan:
+    """A plan directory completely verified (verify_any_plan) earlier in this invocation:
+    the resolved directory, the plan's sha256 and the sha256 of every file it held,
+    fingerprinted before and after the verification. Passed explicitly from one step of an
+    invocation to the next (create -> execute -> aggregate); never stored or shared."""
+
+    plan_dir: str
+    plan_sha256: str
+    files: tuple
+
+
+def plan_fingerprint(plan_dir: Path) -> tuple | None:
+    """((relative path, sha256), ...) of every file of a real plan directory, or None when
+    the directory is missing, a symlink, or holds a symlink or special file (never reused)."""
+    plan_dir = Path(plan_dir)
+    if os.path.islink(plan_dir) or not plan_dir.is_dir():
+        return None
+    files, problems = list_files(plan_dir)
+    if problems:
+        return None
+    return tuple((f, planning.sha256_bytes((plan_dir / f).read_bytes())) for f in files)
+
+
+def _verify(plan_dir: Path) -> tuple[dict, str, VerifiedPlan | None]:
+    """Full verification, and a VerifiedPlan when the files did not change meanwhile."""
+    plan_dir = Path(plan_dir).resolve()
+    before = plan_fingerprint(plan_dir)
+    plan, sha = verify_any_plan(plan_dir)
+    after = plan_fingerprint(plan_dir)
+    ok = before is not None and before == after
+    return plan, sha, VerifiedPlan(str(plan_dir), sha, after) if ok else None
+
+
+def verified_plan(
+    plan_dir: Path, verified: VerifiedPlan | None
+) -> tuple[dict, str, VerifiedPlan | None]:
+    """(plan, plan_sha256, VerifiedPlan): the plan of a directory this invocation already
+    verified completely, when every file is still byte for byte the verified one (the
+    derivation checks are functions of those bytes and of this process's code); the plan
+    is parsed again from its verified bytes. Otherwise (another directory, changed, added,
+    removed or linked files, a changed plan.json) the complete verification runs again."""
+    resolved = Path(plan_dir).resolve()
+    if (
+        verified is not None
+        and verified.plan_dir == str(resolved)
+        and plan_fingerprint(resolved) == verified.files
+    ):
+        plan, sha = planning.load_plan(resolved)
+        if sha == verified.plan_sha256:
+            return plan, sha, verified
+    return _verify(resolved)
+
+
 def create_run(
     plan_dir: Path,
     run_dir: Path,
@@ -707,14 +784,27 @@ def create_run(
     stage: str = "A",
     stage_a_run: Path | None = None,
 ) -> dict:
-    """Verify the plan, check the implementation and create the run directory. Stage B
-    also validates the Stage A run completely (shards, records, aggregate), checks the
-    physical contract against its retained identities, and freezes the Stage B definition
-    before any execution."""
+    """create_run_verified without the VerifiedPlan."""
+    return create_run_verified(plan_dir, run_dir, mode, workers, stage, stage_a_run)[0]
+
+
+def create_run_verified(
+    plan_dir: Path,
+    run_dir: Path,
+    mode: str,
+    workers: int,
+    stage: str = "A",
+    stage_a_run: Path | None = None,
+) -> tuple[dict, VerifiedPlan | None]:
+    """(run, the VerifiedPlan execute may reuse in the same invocation). Verify the plan,
+    check the implementation and create the run directory. Stage B also validates the
+    Stage A run completely (shards, records, aggregate), checks the physical contract
+    against its retained identities, and freezes the Stage B definition before any
+    execution."""
     if mode not in MODES:
         raise RunError(f"mode must be one of {MODES}")
     if stage not in STAGES or (stage == "B") != (stage_a_run is not None):
-        raise RunError("stage must be A, or B with the validated Stage A run it extends")
+        raise RunError("stage must be A, D, or B with the validated Stage A run it extends")
     plan_dir = Path(plan_dir).resolve()
     inputs = {"frozen plan": plan_dir}
     if stage_a_run is not None:
@@ -722,7 +812,9 @@ def create_run(
     run_dir = validate.outside_inputs(run_dir, inputs)  # before anything is written
     if run_dir.exists() and any(run_dir.iterdir()):
         raise RunError(f"{run_dir} exists and is not empty: resume it instead")
-    plan, plan_sha = planning.verify_plan(plan_dir, log=lambda m: None)
+    plan, plan_sha, verified = _verify(plan_dir)
+    if devplan.is_dev_plan(plan) != (stage == "D"):
+        raise RunError("a development plan executes as stage D, and stage D only one")
     compat = plan["roots"][0]["snapshot"]["compatibility_id"]
     identity = replay.execution_identity(compat)
     bound = {}
@@ -736,7 +828,8 @@ def create_run(
                 f"A's: {bound['compatibility']['problems']}"
             )
         plan = validate.stage_view(plan, definition)
-    units = schedule(plan)
+    idx = validate.stage_index(plan)
+    units = schedule(plan, idx)
     threads = {k: os.environ.get(k) for k in replay.THREAD_VARIABLES}
     if mode == "scientific":
         problems = []
@@ -746,7 +839,9 @@ def create_run(
             )
         if any(v != "1" for v in threads.values()):
             problems.append(f"thread variables must all be 1: {threads}")
-        if plan["spec"]["study"] != planning.STUDY.study:
+        studies = {"A": planning.STUDY.study, "B": planning.STUDY.study}
+        studies["D"] = devplan.M3_DEV.study
+        if plan["spec"]["study"] != studies[stage]:
             problems.append("a scientific run executes the study plan only")
         if problems:
             raise RunError(f"a scientific run is refused: {problems}")
@@ -767,14 +862,14 @@ def create_run(
         "study": plan["spec"]["study"],
         "schedule_sha256": digest(units),
         "units": len(units),
-        "roots": [r["root_id"] for r in validate.stage_roots(plan)],
+        "roots": [r["root_id"] for r in idx.roots],
         "implementation_id": identity.implementation_id,
         "identity_status_at_start": identity.status,
         "git_commit_at_start": identity.git_commit,
         "threads": threads,
         "python": sys.version.split()[0],
         "stop_conditions": {
-            "technical_halt": TECHNICAL_HALT[stage],
+            "technical_halt": validate.technical_halt(stage, len(units)),
             "min_free_bytes": MIN_FREE_BYTES,
         },
         "retention": {"anomalies": list(RETAINED_ANOMALIES), "cap": ANOMALY_CAP},
@@ -790,11 +885,20 @@ def create_run(
         f"created run {run['run_id'][:12]} ({mode}): {len(units)} executions, "
         f"{len(run['roots'])} roots, plan {plan_sha[:12]}",
     )
-    return run
+    return run, verified
 
 
 def load_run(run_dir: Path) -> tuple[dict, dict]:
-    """The run and its plan, verified to belong together."""
+    """The run and its plan, verified to belong together (the plan verified completely)."""
+    run, plan, _ = load_run_verified(run_dir)
+    return run, plan
+
+
+def load_run_verified(
+    run_dir: Path, verified: VerifiedPlan | None = None
+) -> tuple[dict, dict, VerifiedPlan | None]:
+    """load_run, reusing a VerifiedPlan of this invocation when the plan directory is
+    still byte for byte the verified one (verified_plan); every other check runs."""
     run_dir = Path(run_dir).resolve()
     run = json.loads((run_dir / "run.json").read_bytes())
     if run.get("run_version") != RUN_VERSION:
@@ -802,7 +906,7 @@ def load_run(run_dir: Path) -> tuple[dict, dict]:
     policy = validate.stop_policy_problems(run)
     if policy:
         raise RunError(f"the run's stop policy does not validate: {policy}")
-    plan, plan_sha = planning.verify_plan(Path(run["plan_dir"]), log=lambda m: None)
+    plan, plan_sha, verified = verified_plan(Path(run["plan_dir"]), verified)
     if plan_sha != run["plan_sha256"]:
         raise RunError(f"the plan {plan_sha[:12]} is not the run's {run['plan_sha256'][:12]}")
     if run.get("stage") == "B":
@@ -812,9 +916,11 @@ def load_run(run_dir: Path) -> tuple[dict, dict]:
         if json.loads(data) != validate.stage_b_definition(plan):
             raise RunError("stage.json is not the plan's Stage B")
         plan = validate.stage_view(plan, json.loads(data))
+    if validate.stage_definition(plan)["stage"] != run.get("stage"):
+        raise RunError(f"the plan's stage is not the run's stage {run.get('stage')!r}")
     if digest(schedule(plan)) != run["schedule_sha256"]:
         raise RunError("the schedule is not the run's")
-    return run, plan
+    return run, plan, verified
 
 
 def _bind_stage_a(a_dir: Path, plan: dict, plan_sha: str, identity) -> tuple[dict, dict]:
@@ -832,7 +938,7 @@ def _bind_stage_a(a_dir: Path, plan: dict, plan_sha: str, identity) -> tuple[dic
     }
 
 
-def recover(run_dir: Path, run: dict, plan: dict) -> dict:
+def recover(run_dir: Path, run: dict, plan: dict, index: validate.StageIndex | None = None) -> dict:
     """Validate every root's committed evidence first; only then preserve interrupted
     attempts (moved to interrupted/ with a manifest) and decide what remains. Stop records,
     invalid evidence and unexplained files refuse the run."""
@@ -847,10 +953,11 @@ def recover(run_dir: Path, run: dict, plan: dict) -> dict:
     for p in sorted((run_dir / "shards").iterdir()):
         if p.name not in known:
             raise RunError(f"unexpected shard evidence {p.name}")
+    idx = validate._index(plan, index)
     found = {}
     for rid in run["roots"]:
         if validate.shard_dir(run_dir, rid).exists():
-            found[rid] = validate.validate_root(run_dir, run, plan, rid, partial=True)
+            found[rid] = validate.validate_root(run_dir, run, plan, rid, partial=True, index=idx)
     for rid, v in found.items():  # every committed attempt is valid; now classify the rest
         n = len(v["summaries"])
         inflight = v["inflight"]
@@ -949,17 +1056,23 @@ def _spawn_pool(workers: int):
 
 
 def execute(
-    run_dir: Path, workers: int, max_roots: int | None = None, pool_factory=_spawn_pool
+    run_dir: Path,
+    workers: int,
+    max_roots: int | None = None,
+    pool_factory=_spawn_pool,
+    verified: VerifiedPlan | None = None,
 ) -> dict:
     """Execute (or resume) the run: recover, then dispatch pending roots to `workers`
     spawned worker processes, at most `workers` outstanding, checking the stop records and
-    free disk space before every dispatch. Aggregates only a complete, unstopped run."""
+    free disk space before every dispatch. Aggregates only a complete, unstopped run.
+    verified: the plan verification create_run_verified made in this invocation (reused
+    only while the plan's files are unchanged); without it the plan is verified again."""
     if workers < 1:
         raise RunError("workers must be >= 1 (every execution runs in a worker process)")
     run_dir = Path(run_dir).resolve()
     lock = _lock(run_dir)
     try:
-        return _execute(run_dir, workers, max_roots, pool_factory)
+        return _execute(run_dir, workers, max_roots, pool_factory, verified)
     finally:
         lock.close()
 
@@ -994,13 +1107,39 @@ def preflight(run: dict, plan: dict) -> dict:
     return compat
 
 
-def _execute(run_dir, workers, max_roots, pool_factory) -> dict:
-    run, plan = load_run(run_dir)
+def development_preflight(run: dict, plan: dict) -> None:
+    """Stage D, before any dispatch (initial execution and every resume): the
+    implementation now is still the run's, clean in a scientific run, with every thread
+    variable 1 in a scientific run. Executes nothing (an attempt under another
+    implementation would otherwise only be refused, as FATAL, by its record check)."""
+    identity = replay.execution_identity(plan["roots"][0]["snapshot"]["compatibility_id"])
+    threads = {k: os.environ.get(k) for k in replay.THREAD_VARIABLES}
+    problems = []
+    if identity.implementation_id != run["implementation_id"]:
+        problems.append(
+            f"implementation {identity.implementation_id[:12]} is not the run's "
+            f"{run['implementation_id'][:12]} (the sources, configuration, dependencies or "
+            "runtime changed)"
+        )
+    if run["mode"] == "scientific":
+        if identity.status != "clean":
+            problems.append(f"implementation identity is {identity.status}")
+        if any(v != "1" for v in threads.values()):
+            problems.append(f"thread variables must all be 1: {threads}")
+    if problems:
+        raise RunError(f"development preflight refused (nothing executed): {problems}")
+
+
+def _execute(run_dir, workers, max_roots, pool_factory, verified=None) -> dict:
+    run, plan, verified = load_run_verified(run_dir, verified)
     if run["stage"] == "B":
         preflight(run, plan)
+    elif run["stage"] == "D":
+        development_preflight(run, plan)
     invocation = f"{os.getpid()}-{time.time_ns()}"
     take_ownership(run_dir, invocation)
-    state = recover(run_dir, run, plan)
+    idx = validate.stage_index(plan)  # once per invocation: every per-root lookup uses it
+    state = recover(run_dir, run, plan, idx)
     # the technical threshold, from validated committed attempts, before any dispatch
     _technical_halt(run_dir, state["technical"], None, run["stop_conditions"]["technical_halt"])
     _log(
@@ -1011,7 +1150,8 @@ def _execute(run_dir, workers, max_roots, pool_factory) -> dict:
     )
     pending = state["pending"][:max_roots] if max_roots is not None else state["pending"]
     tasks = deque(
-        make_task(run_dir, run, plan, rid, state["committed"][rid], invocation) for rid in pending
+        make_task(run_dir, run, plan, rid, state["committed"][rid], invocation, idx)
+        for rid in pending
     )
     started = time.time()
     results, stopped, outstanding, peak = [], None, {}, 0
@@ -1046,7 +1186,7 @@ def _execute(run_dir, workers, max_roots, pool_factory) -> dict:
                     )
                 elif res["status"] == "complete":
                     try:
-                        validate.validate_root(run_dir, run, plan, rid)
+                        validate.validate_root(run_dir, run, plan, rid, index=idx)
                     except RunError as error:
                         res = {"status": "fatal", "root_id": rid, "error": str(error)}
                         _create_once(run_dir / "FATAL.json", res)
@@ -1074,7 +1214,7 @@ def _execute(run_dir, workers, max_roots, pool_factory) -> dict:
         (validate.shard_dir(run_dir, r) / "COMPLETE.json").is_file() for r in run["roots"]
     )
     if not stopped and complete:
-        summary["aggregate"] = aggregate(run_dir)
+        summary["aggregate"] = aggregate(run_dir, verified)
         summary["complete"] = True
     else:
         _log(
@@ -1085,15 +1225,17 @@ def _execute(run_dir, workers, max_roots, pool_factory) -> dict:
     return summary
 
 
-def aggregate(run_dir: Path) -> dict:
+def aggregate(run_dir: Path, verified: VerifiedPlan | None = None) -> dict:
     """executions.jsonl (schedule order), timing.jsonl and aggregate.json, written only from
-    a fully validated, unstopped run, then validated again as written."""
+    a fully validated, unstopped run, then validated again as written. verified: as for
+    execute (the plan is verified again unless its files are the verified ones)."""
     run_dir = Path(run_dir)
-    run, plan = load_run(run_dir)
-    v = validate.validate_run(run_dir, run, plan)
+    run, plan, _ = load_run_verified(run_dir, verified)
+    idx = validate.stage_index(plan)
+    v = validate.validate_run(run_dir, run, plan, index=idx)
     (run_dir / "executions.jsonl").write_bytes(validate.executions_bytes(v["executions"]))
     (run_dir / "timing.jsonl").write_bytes(validate.timing_bytes(v["timing"]))
     out = validate.aggregate_content(run, plan, v)
     (run_dir / "aggregate.json").write_bytes(planning.canonical_json(out))
-    validate.validate_aggregate(run_dir, run, plan, records=False)
+    validate.validate_aggregate(run_dir, run, plan, records=False, index=idx)
     return out

@@ -535,10 +535,11 @@ def _reseal(run_dir: Path, executions: list[dict] | None = None) -> None:
     """Recompute every hash binding (COMPLETE.json, aggregate files) from the evidence as it
     now is, as someone rewriting the evidence would: what remains is semantic validation."""
     run, plan = running.load_run(run_dir)
+    idx = validate.stage_index(plan)
     summaries = []
     for root in (r for r in plan["roots"] if r["stage_a"]):
         d = validate.shard_dir(run_dir, root["root_id"])
-        units = running.root_units(plan, root)
+        units = running.root_units(plan, root, idx)
         attempts = validate.read_attempts(d, units)
         (d / "COMPLETE.json").write_bytes(
             planning.canonical_json(

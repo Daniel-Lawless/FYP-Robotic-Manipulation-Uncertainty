@@ -4,7 +4,10 @@ A stage is defined by its roots (per root: the planned rollouts executed, whethe
 deterministic references are, and the audit rollout) and its predetermined repeats. Stage A's
 definition is derived from the plan's stage_a section exactly as before; Stage B's is
 derived from the plan alone (outcome-blind, see stage_b_definition), frozen in the Stage B
-run directory and bound to it by hash. Every unit keeps the plan's root, action, draw,
+run directory and bound to it by hash. Stage D is a development dataset's single stage
+(devplan.py): its definition is part of the frozen development plan itself (one draw of
+both actions per root, no references, audit roots and repeats), and its technical halt is
+bound to its own schedule (technical_halt). Every unit keeps the plan's root, action, draw,
 perturbation and seed-key identities, so the stages' unit ids are disjoint and their union
 is the full design.
 
@@ -30,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -39,8 +43,11 @@ from robot_uncertainty.stochastic import plan as planning
 
 RUN_VERSION = 2
 # The pre-declared stop policy, persisted in run.json and validated strictly against these:
-# the technical halt is 1% of the stage's executions, rounded down (2,202; 11,706).
+# the technical halt is 1% of the stage's executions, rounded down (2,202; 11,706). A
+# development stage (D) has no fixed size: its threshold is 1% of its own schedule's
+# executions, rounded down (technical_halt; 300 of m3_dev_v1's 30,060).
 TECHNICAL_HALT = {"A": 22, "B": 117}
+STAGES = ("A", "B", "D")
 MIN_FREE_BYTES = 5 * 2**30
 # Full-replay retention beyond the predetermined audit and repeat units: technical failures
 # with a partial record, and these anomalies, the first ANOMALY_CAP per (root, slot, code).
@@ -70,16 +77,51 @@ class EvidenceError(RunError):
     """Evidence that is not the planned, rule-conforming evidence of this run."""
 
 
+RECORD_FIELDS = ("record_id", "identity_id", "implementation_id", "identity_status")
+
+
+def is_hex_id(value) -> bool:
+    """A sha256 hex digest (record and identity ids are)."""
+    return type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def record_presence_problems(s: dict) -> list[str]:
+    """has_record is a boolean; with a record, a valid record_id and identity_id and the
+    implementation and identity status (technical partial records included); without one,
+    none of those fields."""
+    has = s.get("has_record")
+    if has is True:
+        if not is_hex_id(s.get("record_id")) or not is_hex_id(s.get("identity_id")):
+            return ["a record without a valid record_id or identity_id"]
+        if any(type(s.get(k)) is not str or not s.get(k) for k in RECORD_FIELDS[2:]):
+            return ["a record without its implementation or identity status"]
+        return []
+    if has is False:
+        present = [k for k in RECORD_FIELDS if s.get(k) is not None]
+        return [f"record fields {present} without a record"] if present else []
+    return [f"has_record {has!r} is not a boolean"]
+
+
 def digest(value) -> str:
     return planning.sha256_bytes(planning.canonical_json(value))
+
+
+def technical_halt(stage: str, units: int) -> int:
+    """The stage's technical-failure threshold (more committed technical attempts halt)."""
+    if stage == "D":
+        return units // 100
+    return TECHNICAL_HALT[stage]
 
 
 def stop_policy_problems(run: dict) -> list[str]:
     """run.json's stop_conditions are exactly its stage's policy (integers, no other keys)."""
     stage = run.get("stage")
-    if stage not in TECHNICAL_HALT:
+    if stage not in STAGES:
         return [f"unknown stage {stage!r}"]
-    want = {"technical_halt": TECHNICAL_HALT[stage], "min_free_bytes": MIN_FREE_BYTES}
+    units = run.get("units")
+    if stage == "D" and (type(units) is not int or units < 1):
+        return [f"a development run without a schedule size ({units!r})"]
+    want = {"technical_halt": technical_halt(stage, units), "min_free_bytes": MIN_FREE_BYTES}
     got = run.get("stop_conditions")
     if (
         not isinstance(got, dict)
@@ -156,6 +198,19 @@ def stage_b_definition(plan: dict) -> dict:
     return {"stage": "B", "roots": roots, "repeats": repeats}
 
 
+def study_spec(plan: dict):
+    """The plan's study specification: the stochastic pilot's (plan.SPECS) or a development
+    dataset's (devplan.SPECS). Both give the seed key's study and noise label and the
+    Option C scales."""
+    from robot_uncertainty.stochastic import devplan
+
+    study = plan["spec"]["study"]
+    spec = devplan.SPECS.get(study) if devplan.is_dev_plan(plan) else planning.SPECS.get(study)
+    if spec is None:
+        raise RunError(f"unknown study {study!r}")
+    return spec
+
+
 def stage_view(plan: dict, definition: dict) -> dict:
     """The plan as seen by a run of another stage (the plan itself is never changed)."""
     return {**plan, "stage": definition}
@@ -165,19 +220,72 @@ def stage_definition(plan: dict) -> dict:
     return plan.get("stage") or stage_a_definition(plan)
 
 
-def stage_roots(plan: dict) -> list[dict]:
-    by_id = {r["root_id"]: r for r in plan["roots"]}
-    return [by_id[x["root_id"]] for x in stage_definition(plan)["roots"]]
+@dataclass(frozen=True)
+class StageIndex:
+    """One plan view's stage, indexed once so that per-root lookups take constant time. The
+    plan is only read (never changed); the index is bound to the plan object it was built
+    from, and functions given both refuse an index of another plan (or stage view).
+    Lookups keep the linear scans' semantics they replace: plan roots by id as before
+    (the last of a repeated id, as the former dict), a root's stage entry and repeat the
+    first with its id (as next() did)."""
+
+    plan: dict
+    spec: object
+    stage: dict
+    roots: tuple  # the stage's plan roots, in stage order
+    by_id: dict  # root_id -> plan root (every root of the plan)
+    planned: dict  # root_id -> the root's stage entry
+    repeats: dict  # root_id -> the root's repeat entry
+
+    def root(self, root_id: str) -> dict | None:
+        """The stage's plan root with this id, or None when it is not a stage root."""
+        return self.by_id[root_id] if root_id in self.planned else None
 
 
-def root_units(plan: dict, root: dict) -> list[dict]:
-    """The planned executions of one root of the plan's stage, in execution order, with
-    every identity a summary must carry."""
-    rid = root["root_id"]
-    spec = planning.SPECS[plan["spec"]["study"]]
+def stage_index(plan: dict) -> StageIndex:
+    """Index the plan's stage (O(roots)); build once per plan view and pass it on."""
     stage = stage_definition(plan)
-    planned = next(x for x in stage["roots"] if x["root_id"] == rid)
-    repeat = next((r for r in stage["repeats"] if r["root_id"] == rid), None)
+    by_id = {r["root_id"]: r for r in plan["roots"]}
+    planned: dict = {}
+    for x in stage["roots"]:
+        planned.setdefault(x["root_id"], x)
+    repeats: dict = {}
+    for x in stage["repeats"]:
+        repeats.setdefault(x["root_id"], x)
+    return StageIndex(
+        plan=plan,
+        spec=study_spec(plan),
+        stage=stage,
+        roots=tuple(by_id[x["root_id"]] for x in stage["roots"]),
+        by_id=by_id,
+        planned=planned,
+        repeats=repeats,
+    )
+
+
+def _index(plan: dict, index: StageIndex | None) -> StageIndex:
+    if index is None:
+        return stage_index(plan)
+    if index.plan is not plan:
+        raise RunError("the stage index was built for another plan (or stage view)")
+    return index
+
+
+def stage_roots(plan: dict, index: StageIndex | None = None) -> list[dict]:
+    return list(_index(plan, index).roots)
+
+
+def root_units(plan: dict, root: dict, index: StageIndex | None = None) -> list[dict]:
+    """The planned executions of one root of the plan's stage, in execution order, with
+    every identity a summary must carry. Without an index the stage is indexed for this
+    call (O(roots)); callers iterating over roots pass one index built once."""
+    rid = root["root_id"]
+    idx = _index(plan, index)
+    spec = idx.spec
+    planned = idx.planned.get(rid)
+    if planned is None:
+        raise RunError(f"{rid} is not a root of the plan's stage")
+    repeat = idx.repeats.get(rid)
     by_rollout = {p["rollout"]: p for p in root["perturbations"]}
     actions = {a["slot"]: a for a in root["actions"]}
     units = []
@@ -224,8 +332,9 @@ def root_units(plan: dict, root: dict) -> list[dict]:
     return units
 
 
-def schedule(plan: dict) -> list[dict]:
-    return [u for r in stage_roots(plan) for u in root_units(plan, r)]
+def schedule(plan: dict, index: StageIndex | None = None) -> list[dict]:
+    idx = _index(plan, index)
+    return [u for r in idx.roots for u in root_units(plan, r, idx)]
 
 
 def original_index(units: list[dict], unit: dict) -> int:
@@ -319,6 +428,7 @@ def summary_problems(unit: dict, s: dict, run: dict) -> list[str]:
     if s.get("y") != LABELS[status]:
         p.append(f"label y={s.get('y')!r} contradicts status {status}")
     has = s.get("has_record")
+    p += record_presence_problems(s)
     if status == "technical":
         if s.get("technical_cause") not in TECHNICAL_CAUSES:
             p.append(f"technical cause {s.get('technical_cause')!r}")
@@ -326,8 +436,6 @@ def summary_problems(unit: dict, s: dict, run: dict) -> list[str]:
             p.append("technical error message missing")
         if "outcome_id" in s:
             p.append("a technical attempt carries an outcome")
-        if has is not True and (has is not False or s.get("record_id") is not None):
-            p.append("has_record/record_id inconsistent")
     elif has is not True or not s.get("record_id") or not s.get("outcome_id"):
         p.append("a labelled attempt without its complete record")
     if has:
@@ -456,11 +564,12 @@ def repeat_resolution(original: tuple | None, repeat: tuple | None) -> dict:
     return out
 
 
-def repeat_accounting(plan: dict, executions: list[dict]) -> dict:
+def repeat_accounting(plan: dict, executions: list[dict], index: StageIndex | None = None) -> dict:
     """Every predetermined repeat row: approved, unresolved (with reasons) or absent."""
     rows = {e["unit_id"]: e for e in executions if e["kind"] == "repeat"}
     planned, out = [], Counter()
-    for rep in stage_definition(plan)["repeats"]:
+    stage = stage_definition(plan) if index is None else _index(plan, index).stage
+    for rep in stage["repeats"]:
         for slot in rep["order"]:
             uid = f"{rep['root_id']}/rep{rep['rollout']:02d}/a{slot}"
             e = rows.get(uid)
@@ -528,16 +637,18 @@ def validate_root(
     *,
     partial: bool = False,
     records: bool = True,
+    index: StageIndex | None = None,
 ) -> dict:
     """Validate a root's committed evidence (a prefix of its units when partial). Raises
     EvidenceError listing every problem. Returns the summaries, timing, completion and the
     files outside committed evidence (in-flight marker, temporary and unreferenced files) for
     recovery to classify; a strict (not partial) validation refuses any of those."""
-    root = next((r for r in stage_roots(plan) if r["root_id"] == root_id), None)
+    idx = _index(plan, index)
+    root = idx.root(root_id)
     if root is None:
         raise EvidenceError(f"{root_id} is not a root of the run's stage")
     d = shard_dir(run_dir, root_id)
-    units = root_units(plan, root)
+    units = root_units(plan, root, idx)
     problems = []
     # the local inventory: no symlinked directory on the way to the evidence, and no
     # symlinked attempt or replay file (either could point outside the shard)
@@ -663,9 +774,16 @@ def validate_root(
 # --- whole runs ---------------------------------------------------------------------------------
 
 
-def validate_run(run_dir: Path, run: dict, plan: dict, *, records: bool = True) -> dict:
+def validate_run(
+    run_dir: Path,
+    run: dict,
+    plan: dict,
+    *,
+    records: bool = True,
+    index: StageIndex | None = None,
+) -> dict:
     """A complete, unstopped run: every root strictly valid, exactly one result per planned
-    unit in schedule order, and nothing else in shards/."""
+    unit in schedule order, and nothing else in shards/. The stage is indexed once."""
     run_dir = Path(run_dir)
     policy = stop_policy_problems(run)
     if policy:
@@ -675,8 +793,9 @@ def validate_run(run_dir: Path, run: dict, plan: dict, *, records: bool = True) 
         raise EvidenceError(
             f"the run stopped and is not a complete experiment: {[n for n, _ in stops]}"
         )
-    expected = schedule(plan)
-    roots = [r["root_id"] for r in stage_roots(plan)]
+    idx = _index(plan, index)
+    expected = schedule(plan, idx)
+    roots = [r["root_id"] for r in idx.roots]
     if run["roots"] != roots or run["units"] != len(expected):
         raise EvidenceError("run.json does not describe the plan's stage")
     present = sorted(p.name for p in (run_dir / "shards").iterdir())
@@ -686,7 +805,7 @@ def validate_run(run_dir: Path, run: dict, plan: dict, *, records: bool = True) 
         )
     executions, timing, replay_bytes, identities = [], [], 0, {}
     for rid in roots:
-        v = validate_root(run_dir, run, plan, rid, records=records)
+        v = validate_root(run_dir, run, plan, rid, records=records, index=idx)
         executions += v["summaries"]
         timing += v["timing"]
         replay_bytes += v["replay_bytes"]
@@ -698,7 +817,7 @@ def validate_run(run_dir: Path, run: dict, plan: dict, *, records: bool = True) 
         "executions": executions,
         "timing": timing,
         "replay_bytes": replay_bytes,
-        "repeats": repeat_accounting(plan, executions),
+        "repeats": repeat_accounting(plan, executions, idx),
         "identities": [identities[k] for k in sorted(identities)],
     }
 
@@ -730,10 +849,17 @@ def aggregate_content(run: dict, plan: dict, v: dict) -> dict:
     }
 
 
-def validate_aggregate(run_dir: Path, run: dict, plan: dict, *, records: bool = True) -> dict:
+def validate_aggregate(
+    run_dir: Path,
+    run: dict,
+    plan: dict,
+    *,
+    records: bool = True,
+    index: StageIndex | None = None,
+) -> dict:
     """The aggregate files are exactly the content of the validated shards."""
     run_dir = Path(run_dir)
-    v = validate_run(run_dir, run, plan, records=records)
+    v = validate_run(run_dir, run, plan, records=records, index=index)
     problems = []
     for name, want in (
         ("executions.jsonl", executions_bytes(v["executions"])),
@@ -779,10 +905,17 @@ def stage_a_binding(run_dir: Path, run: dict, v: dict) -> dict:
 # (the simulator, primitives, outcome rules, R3/R4, plan.py, which builds the environment and
 # the actions, and diagnostics.py, which defines summaries and retention), configuration,
 # library versions, verified dependencies and the runtime (platform and thread settings).
+# devplan.py and devset.py plan, assemble and load development datasets: the decision
+# states, observations, actions and draws devplan freezes are checked against the plan at
+# every attempt like any plan's, and the environment, actions and PlaceParams the runner
+# executes with remain plan.py's.
 RUNNER_SOURCES = frozenset(
     f"src/robot_uncertainty/stochastic/{n}.py"
-    for n in ("__init__", "__main__", "acceptance", "analyse", "combined", "run", "validate")
-)
+    for n in (
+        "__init__", "__main__", "acceptance", "analyse", "combined", "run", "validate",
+        "devplan", "devset",
+    )
+)  # fmt: skip
 
 
 def physical_contract(identity) -> dict:
