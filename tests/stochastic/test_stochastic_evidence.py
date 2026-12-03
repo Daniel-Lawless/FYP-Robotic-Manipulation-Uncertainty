@@ -436,10 +436,10 @@ def test_technical_halt_boundary(tmp_path, monkeypatch):
     plan = one_root(draws=5)
     units = units_of(plan)
     tech = [u["unit_id"] for u in units if u["kind"] == "stochastic"][:3]
+    monkeypatch.setitem(validate.TECHNICAL_HALT, "A", 2)  # a reduced policy
     run_dir, run = make_run(tmp_path, plan)
     script = Script({t: "technical" for t in tech})
     install(monkeypatch, plan, run, script)
-    monkeypatch.setattr(running, "TECHNICAL_HALT", 2)
     out = execute(run_dir, 1)
     assert out["stopped"] == "HALTED.json" and not out["complete"]
     third = next(u for u in units if u["unit_id"] == tech[2])
@@ -451,9 +451,9 @@ def test_technical_halt_boundary(tmp_path, monkeypatch):
 def test_two_technical_failures_at_a_threshold_of_two_do_not_halt(tmp_path, monkeypatch):
     plan = one_root(draws=5)
     tech = [u["unit_id"] for u in units_of(plan) if u["kind"] == "stochastic"][:2]
+    monkeypatch.setitem(validate.TECHNICAL_HALT, "A", 2)  # a reduced policy
     run_dir, run = make_run(tmp_path, plan)
     install(monkeypatch, plan, run, Script({t: "technical" for t in tech}))
-    monkeypatch.setattr(running, "TECHNICAL_HALT", 2)
     assert execute(run_dir, 1)["complete"]
 
 
@@ -501,6 +501,7 @@ def overshoot_run(tmp_path, monkeypatch, trigger):
     all three are in flight; one of them triggers a stop; the other two finish only after
     the stop record exists."""
     plan = synthetic_plan(draws=2, per_count={0: {"broad": 5}})
+    monkeypatch.setitem(validate.TECHNICAL_HALT, "A", 0)  # a reduced policy
     run_dir, run = make_run(tmp_path, plan)
     first = [validate.root_units(plan, r)[0]["unit_id"] for r in plan["roots"]]
     barrier = threading.Barrier(3, timeout=10)
@@ -516,7 +517,6 @@ def overshoot_run(tmp_path, monkeypatch, trigger):
 
     script = Script({first[0]: "technical"} if trigger == "technical" else {}, hooks={"*": gate})
     install(monkeypatch, plan, run, script)
-    monkeypatch.setattr(running, "TECHNICAL_HALT", 0)
     out = execute(run_dir, 3)
     committed = sorted(
         p.parent.parent.name + "/" + p.name for p in (run_dir / "shards").glob("*/attempts/*.json")
@@ -729,10 +729,10 @@ def test_a_task_of_a_superseded_coordinator_writes_nothing(tmp_path, monkeypatch
 def two_technical(tmp_path, monkeypatch):
     plan = one_root(draws=5)
     tech = [u["unit_id"] for u in units_of(plan) if u["kind"] == "stochastic"][:2]
+    monkeypatch.setitem(validate.TECHNICAL_HALT, "A", 1)  # a reduced policy
     run_dir, run = make_run(tmp_path, plan)
     script = Script({t: "technical" for t in tech})
     install(monkeypatch, plan, run, script)
-    monkeypatch.setattr(running, "TECHNICAL_HALT", 1)
     return plan, run_dir, run, script, tech
 
 
@@ -753,10 +753,10 @@ def test_an_interruption_after_the_crossing_commit_still_halts(tmp_path, monkeyp
             raise Killed()
         return real_write(path, data)
 
-    def halt(run_dir, n, unit_id):
-        if dies == "before the halt is published" and n > 1:
+    def halt(run_dir, n, unit_id, limit):
+        if dies == "before the halt is published" and n > limit:
             raise Killed()
-        return real_halt(run_dir, n, unit_id)
+        return real_halt(run_dir, n, unit_id, limit)
 
     monkeypatch.setattr(running, "_write_new", write)
     monkeypatch.setattr(running, "_technical_halt", halt)

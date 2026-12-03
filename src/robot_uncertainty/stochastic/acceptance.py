@@ -1075,3 +1075,172 @@ def projection(serial: Path, resources: dict) -> dict:
         "note": "excludes anomaly-retained records (at most 2 per root, action and anomaly "
         "code) and environment builds; per-count time interpolated from D = 0, 4, 8",
     }
+
+
+# --- Stage B worker path (diagnostic) ------------------------------------------------------------
+
+# Its own seed domain and geometry generator (never the study's or the other acceptance
+# plan's): one count, two roots, the first a Stage A root. Its Stage B therefore executes an
+# existing-prefix root's new draw (r01) and a newly introduced root's references and draws.
+# The spec is registered at run time in this process and in each worker (pool initializer);
+# plan.py is unchanged.
+STAGE_B_ACCEPTANCE = planning.StudySpec(
+    study="stoch_pilot_v1_stage_b_acceptance",
+    noise_label="s1_5mm_3deg",
+    entropy_label="robot_uncertainty/stochastic pilot v1/stage B acceptance (diagnostic)",
+    root_prefix="acb",
+    quotas=((1, (("broad", 2),)),),
+    stage_a_prefix=(("broad", 1),),
+    master_draws=2,
+    stage_a_draws=1,
+    sigma_xy=0.005,
+    sigma_yaw=math.radians(3.0),
+)
+
+
+def register_stage_b_spec() -> None:
+    planning.SPECS.setdefault(STAGE_B_ACCEPTANCE.study, STAGE_B_ACCEPTANCE)
+
+
+def _stage_b_pool(workers: int):
+    import concurrent.futures as cf
+    import multiprocessing
+
+    return cf.ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=register_stage_b_spec,
+    )
+
+
+def _tree(path: Path) -> dict:
+    return {
+        str(p.relative_to(path)): planning.sha256_bytes(p.read_bytes())
+        for p in sorted(path.rglob("*"))
+        if p.is_file()
+    }
+
+
+def stage_b_acceptance(out: Path, workers: int) -> dict:
+    """One bounded physical check of the Stage B worker path: a diagnostic Stage A run, then
+    a Stage B run created from it and executed by spawned workers (stage.json loaded and
+    checked in each), its real R4 records validated from the persisted evidence."""
+    from robot_uncertainty.sim import replay
+    from robot_uncertainty.stochastic import combined
+
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    check = _Checks(out)
+    started = time.time()
+    register_stage_b_spec()
+    plan_dir, a_dir, b_dir = out / "plan", out / "stage-a", out / "stage-b"
+    planning.write_plan(plan_dir, STAGE_B_ACCEPTANCE, log=lambda m: print(m, flush=True))
+    plan, sha = planning.verify_plan(plan_dir, log=lambda m: None)
+    first, new = plan["roots"]
+    check(
+        "diagnostic plan: own seed domain, one Stage A root and one new root",
+        [r["stage_a"] for r in plan["roots"]] == [True, False]
+        and plan["spec"]["study"] not in (planning.STUDY.study, planning.ACCEPTANCE.study),
+        plan_sha256=sha,
+        seed_domain=plan["spec"]["study"],
+        roots=[r["root_id"] for r in plan["roots"]],
+    )
+    running.create_run(plan_dir, a_dir, "diagnostic", workers)
+    a_out = running.execute(a_dir, workers, pool_factory=_stage_b_pool)
+    a_run, a_plan = running.load_run(a_dir)
+    va = validate.validate_aggregate(a_dir, a_run, a_plan)
+    check("Stage A (diagnostic) complete and valid", a_out["complete"], units=a_run["units"])
+    a_tree = _tree(a_dir)
+    refusal = _refused(
+        lambda: running.create_run(
+            plan_dir, a_dir / "shards" / "new-report", "diagnostic", workers, "B", a_dir
+        )
+    )
+    check(
+        "a Stage B destination beneath Stage A is refused before any write",
+        "refused" in refusal.get("error", "")
+        and not (a_dir / "shards" / "new-report").exists()
+        and _tree(a_dir) == a_tree,
+        refusal=refusal,
+    )
+    b_run = running.create_run(plan_dir, b_dir, "diagnostic", workers, "B", a_dir)
+    compat = b_run["compatibility"]
+    check(
+        "Stage B created: frozen definition, Stage A binding, policy, physical contract",
+        b_run["units"] == 10
+        and b_run["stage_a"] == validate.stage_a_binding(a_dir, a_run, va)
+        and b_run["stop_conditions"]["technical_halt"] == running.TECHNICAL_HALT["B"]
+        and len(set(compat["physical_contract_sha256"].values())) == 1,
+        units=b_run["units"],
+        schedule_sha256=b_run["schedule_sha256"],
+        stage_definition_sha256=b_run["stage_definition_sha256"],
+        compatibility=compat,
+    )
+    b_out = running.execute(b_dir, workers, pool_factory=_stage_b_pool)
+    b_run, b_plan = running.load_run(b_dir)
+    vb = validate.validate_aggregate(b_dir, b_run, b_plan)  # every retained record decoded
+    ex = {e["unit_id"]: e for e in vb["executions"]}
+    fid, nid = first["root_id"], new["root_id"]
+    wanted = (
+        [f"{fid}/r01/a{s}" for s in (0, 1)]
+        + [f"{nid}/ref/a{s}" for s in (0, 1)]
+        + [f"{nid}/r{k:02d}/a{s}" for k in (0, 1) for s in (0, 1)]
+    )
+    labelled = all(ex[u]["status"] != "technical" and ex[u]["has_record"] for u in wanted)
+    crn = all(
+        ex[f"{r}/r{k:02d}/a0"]["perturbation"]
+        == ex[f"{r}/r{k:02d}/a1"]["perturbation"]
+        == {x: p[x] for x in ("perturbation_id", "dx", "dy", "dyaw")}
+        for r, root in ((fid, first), (nid, new))
+        for k, p in enumerate(root["perturbations"])
+        if f"{r}/r{k:02d}/a0" in ex
+    )
+    refs = all(ex[f"{nid}/ref/a{s}"]["perturbation"] is None for s in (0, 1))
+    decoded = {}
+    for e in vb["executions"]:
+        if e["retained"]:
+            payload = (validate.shard_dir(b_dir, e["root_id"]) / e["retained"]["file"]).read_bytes()
+            rec = replay.decode_replay(payload)
+            decoded[e["unit_id"]] = {
+                "record_id": rec.record_id == e["record_id"],
+                "status": rec.status,
+                "perturbation_id": None
+                if rec.perturbation is None
+                else rec.perturbation.perturbation_id,
+                "implementation_id": rec.identity.implementation_id,
+            }
+    check(
+        "Stage B through the worker path: an existing root's new draw and a new root's "
+        "references and draws, both actions, real R4 records, persisted evidence valid",
+        b_out["complete"]
+        and set(ex) == {u["unit_id"] for u in validate.schedule(b_plan)}
+        and labelled
+        and crn
+        and refs
+        and vb["repeats"]["approved"] == vb["repeats"]["planned"] == 2
+        and any(u.startswith(fid) for u in decoded)
+        and any(u.startswith(nid) for u in decoded)
+        and all(d["record_id"] for d in decoded.values()),
+        executions={u: {k: ex[u][k] for k in ("status", "y", "record_id")} for u in ex},
+        retained_records=decoded,
+        repeats=vb["repeats"],
+        worker_results=b_out["results"],
+    )
+    union = combined.combine(
+        plan, [(a_run, a_plan, va["executions"]), (b_run, b_plan, vb["executions"])]
+    )
+    check(
+        "the two runs combine into exactly the design; Stage A untouched",
+        Counter(e["kind"] for e in union) == {"stochastic": 8, "reference": 4, "repeat": 4}
+        and _tree(a_dir) == a_tree,
+        kinds=dict(Counter(e["kind"] for e in union)),
+        sources=dict(Counter(e["source"]["stage"] for e in union)),
+    )
+    result = {
+        "checks": check.checks,
+        "passed": all(c["passed"] for c in check.checks.values()),
+        "seconds": time.time() - started,
+    }
+    (out / "acceptance.json").write_bytes(planning.canonical_json(_jsonable(result)))
+    (out / "acceptance.partial.json").unlink(missing_ok=True)
+    return _jsonable(result)

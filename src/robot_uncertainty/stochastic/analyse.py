@@ -46,10 +46,13 @@ def jeffreys(k: int, n: int, level: float = LEVEL) -> tuple[float, float] | None
     return lo, hi
 
 
-def candidates(plan: dict, executions: list[dict]) -> list[dict]:
-    """Per (root, action): planned and valid draws, outcomes, q_hat and both intervals."""
-    draws = plan["stage_a"]["draws"]
-    roots = {r["root_id"]: r for r in plan["roots"] if r["stage_a"]}
+def candidates(
+    plan: dict, executions: list[dict], roots: list[dict] | None = None, draws: int | None = None
+) -> list[dict]:
+    """Per (root, action): planned and valid draws, outcomes, q_hat and both intervals.
+    roots and draws default to Stage A's (the combined analysis passes all roots and M)."""
+    draws = plan["stage_a"]["draws"] if draws is None else draws
+    roots = {r["root_id"]: r for r in (roots or [r for r in plan["roots"] if r["stage_a"]])}
     by = defaultdict(list)
     refs = {}
     for e in executions:
@@ -146,24 +149,29 @@ def population_summary(cands: list[dict], component: str) -> dict:
     return out
 
 
-def paired(plan: dict, executions: list[dict], cands: list[dict]) -> dict:
+def paired(
+    plan: dict,
+    executions: list[dict],
+    cands: list[dict],
+    roots: list[dict] | None = None,
+    draws: int | None = None,
+) -> dict:
     """The two actions of each root under common random numbers. Two contrasts, reported
     separately (alternative minus baseline):
     - marginal: q_hat(alternative) - q_hat(baseline), each over its own valid draws (the
       denominators can differ when technical failures are present);
     - CRN: over complete pairs only (both actions valid on the same draw),
       (n01 - n10) / n_pairs, where n01 counts draws with baseline 0 and alternative 1.
-    Incomplete pairs are counted as missing, never imputed."""
+    Incomplete pairs are counted as missing, never imputed. roots and draws as candidates."""
     base = {
         r["root_id"]: next(a["slot"] for a in r["actions"] if a["is_baseline"])
-        for r in plan["roots"]
-        if r["stage_a"]
+        for r in (roots or [r for r in plan["roots"] if r["stage_a"]])
     }
     ys = {}
     for e in executions:
         if e["kind"] == "stochastic":
             ys[(e["root_id"], e["rollout"], e["slot"])] = e.get("y")
-    draws = plan["stage_a"]["draws"]
+    draws = plan["stage_a"]["draws"] if draws is None else draws
     q = {(c["root_id"], c["slot"]): c for c in cands}
     rows = []
     for rid, b in sorted(base.items()):
@@ -344,6 +352,8 @@ def _wrist_by_outcome(complete: list[dict]) -> dict:
 def analyse(run_dir: Path) -> dict:
     run_dir = Path(run_dir)
     run, plan = running.load_run(run_dir)
+    if run.get("stage") != "A":
+        raise validate.RunError("this is the Stage A report; analyse Stage B with `combined`")
     # Only a complete, unstopped run whose shards, records and aggregate all validate.
     v = validate.validate_aggregate(run_dir, run, plan)
     agg, executions, timing = v["aggregate"], v["executions"], v["timing"]

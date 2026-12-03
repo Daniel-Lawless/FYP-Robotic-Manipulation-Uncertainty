@@ -1,4 +1,12 @@
-"""The schedule, the evidence layout and the one semantic validator of Stage A evidence.
+"""The schedule, the evidence layout and the one semantic validator of a stage's evidence.
+
+A stage is defined by its roots (per root: the planned rollouts executed, whether the two
+deterministic references are, and the audit rollout) and its predetermined repeats. Stage A's
+definition is derived from the plan's stage_a section exactly as before; Stage B's is
+derived from the plan alone (outcome-blind, see stage_b_definition), frozen in the Stage B
+run directory and bound to it by hash. Every unit keeps the plan's root, action, draw,
+perturbation and seed-key identities, so the stages' unit ids are disjoint and their union
+is the full design.
 
 Recovery, aggregation and analysis all validate through this module: a summary is accepted
 only if it is the planned execution (root, action slot, kind, rollout, baseline designation,
@@ -30,6 +38,10 @@ from robot_uncertainty.sim import replay
 from robot_uncertainty.stochastic import plan as planning
 
 RUN_VERSION = 2
+# The pre-declared stop policy, persisted in run.json and validated strictly against these:
+# the technical halt is 1% of the stage's executions, rounded down (2,202; 11,706).
+TECHNICAL_HALT = {"A": 22, "B": 117}
+MIN_FREE_BYTES = 5 * 2**30
 # Full-replay retention beyond the predetermined audit and repeat units: technical failures
 # with a partial record, and these anomalies, the first ANOMALY_CAP per (root, slot, code).
 RETAINED_ANOMALIES = (
@@ -62,16 +74,110 @@ def digest(value) -> str:
     return planning.sha256_bytes(planning.canonical_json(value))
 
 
+def stop_policy_problems(run: dict) -> list[str]:
+    """run.json's stop_conditions are exactly its stage's policy (integers, no other keys)."""
+    stage = run.get("stage")
+    if stage not in TECHNICAL_HALT:
+        return [f"unknown stage {stage!r}"]
+    want = {"technical_halt": TECHNICAL_HALT[stage], "min_free_bytes": MIN_FREE_BYTES}
+    got = run.get("stop_conditions")
+    if (
+        not isinstance(got, dict)
+        or set(got) != set(want)
+        or any(type(got[k]) is not int or got[k] != v for k, v in want.items())
+    ):
+        return [f"stop_conditions {got!r} are not Stage {stage}'s policy {want}"]
+    return []
+
+
+def outside_inputs(dest: Path, inputs: dict[str, Path]) -> Path:
+    """dest resolved (symlinks followed, missing descendants allowed), refused if it is any
+    input or lies beneath one; checked before anything is written."""
+    out = Path(dest).resolve()
+    for name, path in inputs.items():
+        path = Path(path).resolve()
+        if out == path or path in out.parents:
+            raise RunError(f"{dest} resolves to {out}, inside the {name} {path}: refused")
+    return out
+
+
 # --- the schedule -----------------------------------------------------------------------------
 
 
+def stage_a_definition(plan: dict) -> dict:
+    return {
+        "stage": "A",
+        "roots": [
+            {
+                "root_id": r["root_id"],
+                "rollouts": [0, plan["stage_a"]["draws"]],
+                "references": True,
+                "audit_rollout": r["audit_rollout"],
+            }
+            for r in plan["roots"]
+            if r["stage_a"]
+        ],
+        "repeats": plan["stage_a"]["repeats"],
+    }
+
+
+def stage_b_definition(plan: dict) -> dict:
+    """Stage B from the frozen plan alone (no outcome is read): draws stage_a_draws..M-1 of
+    every Stage A root; draws 0..M-1 and both references of every other root; one audit
+    rollout per root among its Stage B draws; and one repeat root per distractor count (any
+    of the count's roots) at a rollout >= stage_a_draws, so every repeat's original is a new
+    Stage B execution. Selections are sha256 choices (plan.selection_hash) with their own
+    purposes, never Stage A's."""
+    spec = planning.SPECS[plan["spec"]["study"]]
+    first, m = plan["stage_a"]["draws"], spec.master_draws
+    roots, repeats = [], []
+    for r in plan["roots"]:
+        lo = first if r["stage_a"] else 0
+        roots.append(
+            {
+                "root_id": r["root_id"],
+                "rollouts": [lo, m],
+                "references": not r["stage_a"],
+                "audit_rollout": lo
+                + planning.selection_hash(spec, "stage-b-audit", r["root_id"]) % (m - lo),
+            }
+        )
+    for count in spec.counts():
+        here = [r for r in plan["roots"] if r["count"] == count]
+        if not here:
+            continue
+        root = here[planning.selection_hash(spec, "stage-b-repeat-root", str(count)) % len(here)]
+        rollout = first + planning.selection_hash(spec, "stage-b-repeat-rollout", str(count)) % (
+            m - first
+        )
+        repeats.append(
+            {"count": count, "root_id": root["root_id"], "rollout": rollout, "order": [1, 0]}
+        )
+    return {"stage": "B", "roots": roots, "repeats": repeats}
+
+
+def stage_view(plan: dict, definition: dict) -> dict:
+    """The plan as seen by a run of another stage (the plan itself is never changed)."""
+    return {**plan, "stage": definition}
+
+
+def stage_definition(plan: dict) -> dict:
+    return plan.get("stage") or stage_a_definition(plan)
+
+
+def stage_roots(plan: dict) -> list[dict]:
+    by_id = {r["root_id"]: r for r in plan["roots"]}
+    return [by_id[x["root_id"]] for x in stage_definition(plan)["roots"]]
+
+
 def root_units(plan: dict, root: dict) -> list[dict]:
-    """The planned executions of one Stage A root, in execution order, with every identity
-    a summary must carry."""
+    """The planned executions of one root of the plan's stage, in execution order, with
+    every identity a summary must carry."""
     rid = root["root_id"]
     spec = planning.SPECS[plan["spec"]["study"]]
-    draws = plan["stage_a"]["draws"]
-    repeat = next((r for r in plan["stage_a"]["repeats"] if r["root_id"] == rid), None)
+    stage = stage_definition(plan)
+    planned = next(x for x in stage["roots"] if x["root_id"] == rid)
+    repeat = next((r for r in stage["repeats"] if r["root_id"] == rid), None)
     by_rollout = {p["rollout"]: p for p in root["perturbations"]}
     actions = {a["slot"]: a for a in root["actions"]}
     units = []
@@ -100,12 +206,13 @@ def root_units(plan: dict, root: dict) -> list[dict]:
             }
         )
 
-    for s in (0, 1):
-        unit("reference", s, None, f"{rid}/ref/a{s}", [])
-    for r in range(draws):
+    if planned["references"]:
+        for s in (0, 1):
+            unit("reference", s, None, f"{rid}/ref/a{s}", [])
+    for r in range(*planned["rollouts"]):
         for s in (0, 1):
             retain = []
-            if r == root["audit_rollout"]:
+            if r == planned["audit_rollout"]:
                 retain.append("audit")
             if repeat and r == repeat["rollout"]:
                 retain.append("repeat_original")
@@ -118,7 +225,7 @@ def root_units(plan: dict, root: dict) -> list[dict]:
 
 
 def schedule(plan: dict) -> list[dict]:
-    return [u for r in plan["roots"] if r["stage_a"] for u in root_units(plan, r)]
+    return [u for r in stage_roots(plan) for u in root_units(plan, r)]
 
 
 def original_index(units: list[dict], unit: dict) -> int:
@@ -353,7 +460,7 @@ def repeat_accounting(plan: dict, executions: list[dict]) -> dict:
     """Every predetermined repeat row: approved, unresolved (with reasons) or absent."""
     rows = {e["unit_id"]: e for e in executions if e["kind"] == "repeat"}
     planned, out = [], Counter()
-    for rep in plan["stage_a"]["repeats"]:
+    for rep in stage_definition(plan)["repeats"]:
         for slot in rep["order"]:
             uid = f"{rep['root_id']}/rep{rep['rollout']:02d}/a{slot}"
             e = rows.get(uid)
@@ -426,9 +533,9 @@ def validate_root(
     EvidenceError listing every problem. Returns the summaries, timing, completion and the
     files outside committed evidence (in-flight marker, temporary and unreferenced files) for
     recovery to classify; a strict (not partial) validation refuses any of those."""
-    root = next((r for r in plan["roots"] if r["root_id"] == root_id and r["stage_a"]), None)
+    root = next((r for r in stage_roots(plan) if r["root_id"] == root_id), None)
     if root is None:
-        raise EvidenceError(f"{root_id} is not a Stage A root of the plan")
+        raise EvidenceError(f"{root_id} is not a root of the run's stage")
     d = shard_dir(run_dir, root_id)
     units = root_units(plan, root)
     problems = []
@@ -453,6 +560,7 @@ def validate_root(
     complete = (d / "COMPLETE.json").exists()
     counts: Counter = Counter()
     decoded: dict[int, object] = {}
+    identities: dict[str, object] = {}  # the retained records' execution identities
     needed = {original_index(units, u) for u in units if u["kind"] == "repeat"}
     needed |= {u["index"] for u in units if u["kind"] == "repeat"}
     referenced = set()
@@ -491,6 +599,7 @@ def validate_root(
                 problems.append(f"{tag}: retained record does not decode: {error}")
                 continue
             problems += [f"{tag}: {x}" for x in record_problems(u, s, record, run)]
+            identities[record.identity.identity_id] = record.identity
             if u["index"] in needed:
                 decoded[u["index"]] = record
     # reproducibility: recompute every committed repeat's resolution from its records
@@ -547,6 +656,7 @@ def validate_root(
         "temporary": temporary,
         "unreferenced": unreferenced,
         "replay_bytes": sum((d / f).stat().st_size for f in referenced),
+        "identities": identities,
     }
 
 
@@ -557,26 +667,30 @@ def validate_run(run_dir: Path, run: dict, plan: dict, *, records: bool = True) 
     """A complete, unstopped run: every root strictly valid, exactly one result per planned
     unit in schedule order, and nothing else in shards/."""
     run_dir = Path(run_dir)
+    policy = stop_policy_problems(run)
+    if policy:
+        raise EvidenceError(f"the run's stop policy does not validate: {policy}")
     stops = stop_records(run_dir)
     if stops:
         raise EvidenceError(
             f"the run stopped and is not a complete experiment: {[n for n, _ in stops]}"
         )
     expected = schedule(plan)
-    roots = [r["root_id"] for r in plan["roots"] if r["stage_a"]]
+    roots = [r["root_id"] for r in stage_roots(plan)]
     if run["roots"] != roots or run["units"] != len(expected):
-        raise EvidenceError("run.json does not describe the plan's Stage A")
+        raise EvidenceError("run.json does not describe the plan's stage")
     present = sorted(p.name for p in (run_dir / "shards").iterdir())
     if present != sorted(roots):
         raise EvidenceError(
             f"shards/ holds {sorted(set(present) ^ set(roots))[:10]} beyond or short of the plan"
         )
-    executions, timing, replay_bytes = [], [], 0
+    executions, timing, replay_bytes, identities = [], [], 0, {}
     for rid in roots:
         v = validate_root(run_dir, run, plan, rid, records=records)
         executions += v["summaries"]
         timing += v["timing"]
         replay_bytes += v["replay_bytes"]
+        identities.update(v["identities"])
     ids = [e["unit_id"] for e in executions]
     if ids != [u["unit_id"] for u in expected] or len(set(ids)) != len(ids):
         raise EvidenceError("the executions are not exactly one result per planned unit")
@@ -585,6 +699,7 @@ def validate_run(run_dir: Path, run: dict, plan: dict, *, records: bool = True) 
         "timing": timing,
         "replay_bytes": replay_bytes,
         "repeats": repeat_accounting(plan, executions),
+        "identities": [identities[k] for k in sorted(identities)],
     }
 
 
@@ -636,6 +751,92 @@ def validate_aggregate(run_dir: Path, run: dict, plan: dict, *, records: bool = 
         raise EvidenceError(f"the aggregate does not validate: {problems}")
     v["aggregate"] = want
     return v
+
+
+# --- Stage B: binding to Stage A and the physical contract ----------------------------------
+
+
+def stage_a_binding(run_dir: Path, run: dict, v: dict) -> dict:
+    """What a Stage B run binds of its validated Stage A run (v: validate_aggregate)."""
+    return {
+        "run_id": run["run_id"],
+        "mode": run["mode"],
+        "plan_sha256": run["plan_sha256"],
+        "schedule_sha256": run["schedule_sha256"],
+        "units": run["units"],
+        "implementation_id": run["implementation_id"],
+        "aggregate_sha256": planning.sha256_bytes((Path(run_dir) / "aggregate.json").read_bytes()),
+        "executions_sha256": v["aggregate"]["executions_sha256"],
+        "identity_ids": sorted(i.identity_id for i in v["identities"]),
+    }
+
+
+# Runner sources schedule, persist, validate and analyse executions and may differ between
+# the stages' implementations: every input they pass to R4 (snapshot bytes, action_id,
+# perturbation bits, evaluation_id) is checked against the frozen plan at every attempt, and
+# R4 itself executes, traces and labels. Everything else in an identity's implementation is
+# the physical contract and must be identical: the semantic versions, every other source
+# (the simulator, primitives, outcome rules, R3/R4, plan.py, which builds the environment and
+# the actions, and diagnostics.py, which defines summaries and retention), configuration,
+# library versions, verified dependencies and the runtime (platform and thread settings).
+RUNNER_SOURCES = frozenset(
+    f"src/robot_uncertainty/stochastic/{n}.py"
+    for n in ("__init__", "__main__", "acceptance", "analyse", "combined", "run", "validate")
+)
+
+
+def physical_contract(identity) -> dict:
+    return {
+        "identity_version": identity.version,
+        "semantic_versions": [list(x) for x in identity.semantic_versions],
+        "sources": sorted([p, h] for p, h in identity.sources if p not in RUNNER_SOURCES),
+        "configuration": [list(x) for x in identity.configuration],
+        "versions": [list(x) for x in identity.versions],
+        "dependencies": [list(x) for x in identity.dependencies],
+        "runtime": [list(x) for x in identity.runtime],
+    }
+
+
+def contract_compatibility(stage_a: list, stage_b: list) -> dict:
+    """Stage B's execution identities against Stage A's retained ones: every identity clean,
+    one physical contract per stage, and the same contract in both. Implementation ids may
+    then differ only through runner sources (listed)."""
+    problems, contracts = [], {}
+    for name, ids in (("stage_a", stage_a), ("stage_b", stage_b)):
+        if not ids:
+            problems.append(f"{name}: no execution identity")
+            continue
+        problems += [
+            f"{name}: identity {i.identity_id[:12]} is {i.status}"
+            for i in ids
+            if i.status != "clean"
+        ]
+        if len({digest(physical_contract(i)) for i in ids}) > 1:
+            problems.append(f"{name}: its identities have different physical contracts")
+        contracts[name] = physical_contract(ids[0])
+    runner = []
+    if len(contracts) == 2:
+        a, b = contracts["stage_a"], contracts["stage_b"]
+        for k in sorted(k for k in a if a[k] != b[k]):
+            if k == "sources":
+                x, y = dict(map(tuple, a[k])), dict(map(tuple, b[k]))
+                k += f" {sorted(f for f in x.keys() | y.keys() if x.get(f) != y.get(f))}"
+            problems.append(f"physical contract differs: {k}")
+        ra, rb = (
+            {f: h for f, h in ids[0].sources if f in RUNNER_SOURCES} for ids in (stage_a, stage_b)
+        )
+        runner = sorted(f for f in ra.keys() | rb.keys() if ra.get(f) != rb.get(f))
+    return {
+        "compatible": not problems,
+        "problems": problems,
+        "physical_contract_sha256": {k: digest(c) for k, c in contracts.items()},
+        "implementation_ids": {
+            k: sorted({i.implementation_id for i in ids})
+            for k, ids in (("stage_a", stage_a), ("stage_b", stage_b))
+        },
+        "runner_sources_changed": runner,
+        "runner_sources": sorted(RUNNER_SOURCES),
+    }
 
 
 def fsync_dir(path: Path) -> None:

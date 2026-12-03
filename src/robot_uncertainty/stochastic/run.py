@@ -1,8 +1,19 @@
-"""Stage A execution: every planned execution (attempt) through R4, one shard per root.
+"""Stage A and Stage B execution: every planned execution (attempt) through R4, one shard
+per root. A run executes one stage (validate.py defines both); Stage B is a separate run
+directory, created only from a validated Stage A run whose identities and aggregate it
+binds in run.json, with its frozen stage definition (stage.json, hash in run.json). Stage A
+evidence is never copied into, imported by or written from a Stage B run, and no run or
+report destination may resolve to or beneath the plan or an input run. Before every
+dispatch (initial execution and resume) a Stage B run's preflight revalidates the Stage A
+binding and the implementation now against the pinned one; run.json's stop policy is
+validated strictly (validate.stop_policy_problems) whenever a run is loaded or validated.
 
-Schedule (per Stage A root, in this order, all from the root's canonical R3 snapshot):
-  ref/a0, ref/a1                       deterministic references (perturbation None)
-  r00/a0, r00/a1, ..., r19/a0, r19/a1  stochastic: planned draw r, shared by both actions
+Schedule (per root of the stage, in this order, all from the root's canonical R3 snapshot):
+  ref/a0, ref/a1                       deterministic references (perturbation None; Stage A
+                                       roots in Stage A, the other roots in Stage B)
+  r<lo>/a0, r<lo>/a1, ..., r<hi>/a1    stochastic: planned draw r, shared by both actions
+                                       (Stage A 0..19; Stage B 20..49 on Stage A roots and
+                                       0..49 on the others)
   rep<r>/a1, rep<r>/a0                 reproducibility repeat (selected roots only), reversed
 Each execution restores the snapshot inside R4, so its result does not depend on what ran
 before it (the repeats check this against different preceding histories).
@@ -30,12 +41,14 @@ FATAL (the run cannot be resumed until the owner investigates):
 - a reproducibility repeat whose complete records disagree under R4;
 - evidence that does not validate, a second commit of an attempt, a worker process failure.
 HALT (HALTED.json):
-- more than TECHNICAL_HALT (22, 1% of the 2,202 Stage A executions) committed technical
-  failures. The count is of canonical markers of committed technical attempts (temporary
-  files excluded), and recovery recomputes it from the validated committed attempts and
-  halts again before any dispatch, so neither an interruption between the crossing commit
-  and the halt's publication nor deleting HALTED.json resumes a run above the threshold
-  (there is no override);
+- more committed technical failures than the run's stop_conditions.technical_halt, which is
+  TECHNICAL_HALT[stage]: 1% of the stage's executions, rounded down (22 of Stage A's 2,202;
+  117 of Stage B's 11,706). This is the operational halt; the < 0.5% technical rate is a
+  separate review criterion of the analysis. The count is of canonical markers of committed
+  technical attempts (temporary files excluded), and recovery recomputes it from the
+  validated committed attempts and halts again before any dispatch, so neither an
+  interruption between the crossing commit and the halt's publication nor deleting
+  HALTED.json resumes a run above the threshold (there is no override);
 - free disk space below MIN_FREE_BYTES (resumable once space is freed and HALTED.json is
   removed after review).
 The stop takes effect when its record is published. Workers check the stop records and free
@@ -47,7 +60,7 @@ most workers - 1 attempts commit after publication (2 with three workers). Attem
 workers commit between the crossing commit and its publication (one marker write and one
 directory listing) are not bounded by that figure, but each worker commits at most one
 technical attempt once the count exceeds the threshold, so a technical halt leaves at most
-TECHNICAL_HALT + workers technical failures (25 with three).
+threshold + workers technical failures (25 in Stage A and 120 in Stage B with three).
 Ownership. The coordinator holds LOCK exclusively for its lifetime and, before recovery,
 takes WORKERS.lock exclusively (refusing if any worker holds it) and publishes OWNER.json
 with its invocation. A worker holds WORKERS.lock shared for the whole of a task and executes
@@ -81,8 +94,10 @@ from robot_uncertainty.stochastic import diagnostics, validate
 from robot_uncertainty.stochastic import plan as planning
 from robot_uncertainty.stochastic.validate import (  # noqa: F401  (re-exported)
     ANOMALY_CAP,
+    MIN_FREE_BYTES,
     RETAINED_ANOMALIES,
     RUN_VERSION,
+    TECHNICAL_HALT,
     EvidenceError,
     RunError,
     digest,
@@ -90,9 +105,8 @@ from robot_uncertainty.stochastic.validate import (  # noqa: F401  (re-exported)
     schedule,
 )
 
-STAGE = "A"
-TECHNICAL_HALT = 22
-MIN_FREE_BYTES = 5 * 2**30
+STAGES = ("A", "B")
+STAGE_FILE = "stage.json"
 MODES = ("scientific", "diagnostic")
 FATAL_TYPES = (
     decision.DecisionMismatch,
@@ -190,12 +204,12 @@ def technical_count(run_dir: Path) -> int:
     return sum(not n.startswith(".") for n in os.listdir(folder)) if folder.is_dir() else 0
 
 
-def _technical_halt(run_dir: Path, n: int, unit_id: str | None) -> None:
-    if n > TECHNICAL_HALT:
+def _technical_halt(run_dir: Path, n: int, unit_id: str | None, limit: int) -> None:
+    if n > limit:
         _create_once(
             Path(run_dir) / "HALTED.json",
             {
-                "reason": f"{n} technical failures > {TECHNICAL_HALT}",
+                "reason": f"{n} technical failures > {limit}",
                 "unit_id": unit_id,
                 "time": time.time(),
             },
@@ -207,12 +221,19 @@ def _technical_halt(run_dir: Path, n: int, unit_id: str | None) -> None:
 _W: dict = {"started": time.time(), "plan": None, "env": None, "count": None, "shards": 0}
 
 
-def _plan(plan_dir: str, plan_sha256: str) -> dict:
-    if _W["plan"] is None or _W["plan"][1] != plan_sha256:
-        plan, sha = planning.load_plan(Path(plan_dir))
-        if sha != plan_sha256:
-            raise _Fatal(f"the plan changed: {sha} is not the run's {plan_sha256}")
-        _W["plan"] = (plan, sha, {r["root_id"]: r for r in plan["roots"]})
+def _plan(task: dict) -> dict:
+    """The plan as the run's stage sees it, each file checked against the run's hash."""
+    key = (task["plan_sha256"], task["stage_sha256"])
+    if _W["plan"] is None or _W["plan"][1] != key:
+        plan, sha = planning.load_plan(Path(task["plan_dir"]))
+        if sha != task["plan_sha256"]:
+            raise _Fatal(f"the plan changed: {sha} is not the run's {task['plan_sha256']}")
+        if task["stage_sha256"] is not None:
+            data = Path(task["stage_file"]).read_bytes()
+            if planning.sha256_bytes(data) != task["stage_sha256"]:
+                raise _Fatal("the stage definition is not the run's")
+            plan = validate.stage_view(plan, json.loads(data))
+        _W["plan"] = (plan, key, {r["root_id"]: r for r in plan["roots"]})
     return _W["plan"][0]
 
 
@@ -273,6 +294,9 @@ def make_task(
         "implementation_id": run["implementation_id"],
         "mode": run["mode"],
         "invocation": invocation,
+        "stage_file": str(Path(run_dir) / STAGE_FILE) if run.get("stage") == "B" else None,
+        "stage_sha256": run.get("stage_definition_sha256"),
+        "technical_halt": run["stop_conditions"]["technical_halt"],
     }
 
 
@@ -384,7 +408,7 @@ def _worker_stats(started: float) -> dict:
 
 def _prepare(task: dict) -> dict:
     """The root's frozen inputs, each checked against the plan; the env for its count."""
-    plan = _plan(task["plan_dir"], task["plan_sha256"])
+    plan = _plan(task)
     spec = planning.SPECS[plan["spec"]["study"]]
     root = _W["plan"][2][task["root_id"]]
     units = root_units(plan, root)
@@ -484,7 +508,9 @@ def _execute_shard(task: dict, current: dict) -> dict:
             marker = technical_marker(run_dir, unit["unit_id"])
             marker.parent.mkdir(exist_ok=True)
             _write_new(marker, b"")
-            _technical_halt(run_dir, technical_count(run_dir), unit["unit_id"])
+            _technical_halt(
+                run_dir, technical_count(run_dir), unit["unit_id"], task["technical_halt"]
+            )
     if not (d / "COMPLETE.json").exists():
         attempts = validate.read_attempts(d, units)
         run = {"plan_sha256": task["plan_sha256"], "run_id": task["run_id"]}
@@ -663,17 +689,44 @@ def _log(run_dir: Path, message: str) -> None:
         f.write(line + "\n")
 
 
-def create_run(plan_dir: Path, run_dir: Path, mode: str, workers: int) -> dict:
-    """Verify the plan, check the implementation and create the run directory."""
+def create_run(
+    plan_dir: Path,
+    run_dir: Path,
+    mode: str,
+    workers: int,
+    stage: str = "A",
+    stage_a_run: Path | None = None,
+) -> dict:
+    """Verify the plan, check the implementation and create the run directory. Stage B
+    also validates the Stage A run completely (shards, records, aggregate), checks the
+    physical contract against its retained identities, and freezes the Stage B definition
+    before any execution."""
     if mode not in MODES:
         raise RunError(f"mode must be one of {MODES}")
-    plan_dir, run_dir = Path(plan_dir).resolve(), Path(run_dir).resolve()
+    if stage not in STAGES or (stage == "B") != (stage_a_run is not None):
+        raise RunError("stage must be A, or B with the validated Stage A run it extends")
+    plan_dir = Path(plan_dir).resolve()
+    inputs = {"frozen plan": plan_dir}
+    if stage_a_run is not None:
+        inputs["Stage A run"] = Path(stage_a_run)
+    run_dir = validate.outside_inputs(run_dir, inputs)  # before anything is written
     if run_dir.exists() and any(run_dir.iterdir()):
         raise RunError(f"{run_dir} exists and is not empty: resume it instead")
     plan, plan_sha = planning.verify_plan(plan_dir, log=lambda m: None)
-    units = schedule(plan)
     compat = plan["roots"][0]["snapshot"]["compatibility_id"]
     identity = replay.execution_identity(compat)
+    bound = {}
+    if stage == "B":
+        definition, bound = _bind_stage_a(Path(stage_a_run).resolve(), plan, plan_sha, identity)
+        validate.outside_inputs(run_dir, {"Stage A run's plan": bound["stage_a_plan_dir"]})
+        del bound["stage_a_plan_dir"]
+        if mode == "scientific" and not bound["compatibility"]["compatible"]:
+            raise RunError(
+                f"a scientific Stage B is refused: the physical contract differs from Stage "
+                f"A's: {bound['compatibility']['problems']}"
+            )
+        plan = validate.stage_view(plan, definition)
+    units = schedule(plan)
     threads = {k: os.environ.get(k) for k in replay.THREAD_VARIABLES}
     if mode == "scientific":
         problems = []
@@ -689,24 +742,34 @@ def create_run(plan_dir: Path, run_dir: Path, mode: str, workers: int) -> dict:
             raise RunError(f"a scientific run is refused: {problems}")
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "shards").mkdir()
+    if stage == "B":  # frozen before any execution; bound by hash in run.json
+        _write_once(run_dir / STAGE_FILE, plan["stage"])
+        os.chmod(run_dir / STAGE_FILE, 0o444)
+        bound["stage_definition_sha256"] = planning.sha256_bytes(
+            (run_dir / STAGE_FILE).read_bytes()
+        )
     run = {
         "run_version": RUN_VERSION,
-        "stage": STAGE,
+        "stage": stage,
         "mode": mode,
         "plan_dir": str(plan_dir),
         "plan_sha256": plan_sha,
         "study": plan["spec"]["study"],
         "schedule_sha256": digest(units),
         "units": len(units),
-        "roots": plan["stage_a"]["roots"],
+        "roots": [r["root_id"] for r in validate.stage_roots(plan)],
         "implementation_id": identity.implementation_id,
         "identity_status_at_start": identity.status,
         "git_commit_at_start": identity.git_commit,
         "threads": threads,
         "python": sys.version.split()[0],
-        "stop_conditions": {"technical_halt": TECHNICAL_HALT, "min_free_bytes": MIN_FREE_BYTES},
+        "stop_conditions": {
+            "technical_halt": TECHNICAL_HALT[stage],
+            "min_free_bytes": MIN_FREE_BYTES,
+        },
         "retention": {"anomalies": list(RETAINED_ANOMALIES), "cap": ANOMALY_CAP},
         "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        **bound,
     }
     run["run_id"] = digest(
         {k: run[k] for k in ("plan_sha256", "schedule_sha256", "stage", "mode", "created")}
@@ -726,12 +789,37 @@ def load_run(run_dir: Path) -> tuple[dict, dict]:
     run = json.loads((run_dir / "run.json").read_bytes())
     if run.get("run_version") != RUN_VERSION:
         raise RunError(f"run_version {run.get('run_version')} is not {RUN_VERSION}")
+    policy = validate.stop_policy_problems(run)
+    if policy:
+        raise RunError(f"the run's stop policy does not validate: {policy}")
     plan, plan_sha = planning.verify_plan(Path(run["plan_dir"]), log=lambda m: None)
     if plan_sha != run["plan_sha256"]:
         raise RunError(f"the plan {plan_sha[:12]} is not the run's {run['plan_sha256'][:12]}")
+    if run.get("stage") == "B":
+        data = (run_dir / STAGE_FILE).read_bytes()
+        if planning.sha256_bytes(data) != run["stage_definition_sha256"]:
+            raise RunError("stage.json is not the run's frozen Stage B definition")
+        if json.loads(data) != validate.stage_b_definition(plan):
+            raise RunError("stage.json is not the plan's Stage B")
+        plan = validate.stage_view(plan, json.loads(data))
     if digest(schedule(plan)) != run["schedule_sha256"]:
         raise RunError("the schedule is not the run's")
     return run, plan
+
+
+def _bind_stage_a(a_dir: Path, plan: dict, plan_sha: str, identity) -> tuple[dict, dict]:
+    """(the Stage B definition, run.json fields binding the validated Stage A run). Stage
+    A is only read."""
+    a_run, a_plan = load_run(a_dir)
+    if a_run.get("stage") != "A" or a_run["plan_sha256"] != plan_sha:
+        raise RunError(f"{a_dir} is not a Stage A run of this plan")
+    va = validate.validate_aggregate(a_dir, a_run, a_plan)
+    return validate.stage_b_definition(plan), {
+        "stage_a_plan_dir": a_run["plan_dir"],
+        "stage_a_run_dir": str(a_dir),
+        "stage_a": validate.stage_a_binding(a_dir, a_run, va),
+        "compatibility": validate.contract_compatibility(va["identities"], [identity]),
+    }
 
 
 def recover(run_dir: Path, run: dict, plan: dict) -> dict:
@@ -866,13 +954,45 @@ def execute(
         lock.close()
 
 
+def preflight(run: dict, plan: dict) -> dict:
+    """Stage B, before any dispatch (initial execution and every resume): the Stage A
+    evidence revalidated and still the bound evidence, and the implementation now still the
+    run's (implementation_id) with the pinned physical contracts (sources, configuration,
+    dependencies, runtime). A scientific run also needs clean identities. Executes nothing."""
+    a_dir = Path(run["stage_a_run_dir"])
+    a_run, a_plan = load_run(a_dir)
+    va = validate.validate_aggregate(a_dir, a_run, a_plan)
+    problems = []
+    if validate.stage_a_binding(a_dir, a_run, va) != run["stage_a"]:
+        problems.append("the Stage A evidence is not the evidence this run is bound to")
+    identity = replay.execution_identity(plan["roots"][0]["snapshot"]["compatibility_id"])
+    compat = validate.contract_compatibility(va["identities"], [identity])
+    if compat["physical_contract_sha256"] != run["compatibility"]["physical_contract_sha256"]:
+        problems.append(
+            "the physical contract (sources, configuration, dependencies or runtime) is not "
+            f"the pinned one: {compat['problems'] or compat['physical_contract_sha256']}"
+        )
+    if identity.implementation_id != run["implementation_id"]:
+        problems.append(
+            f"implementation {identity.implementation_id[:12]} is not the run's "
+            f"{run['implementation_id'][:12]}"
+        )
+    if run["mode"] == "scientific" and not compat["compatible"]:
+        problems += compat["problems"]
+    if problems:
+        raise RunError(f"Stage B preflight refused (nothing executed): {problems}")
+    return compat
+
+
 def _execute(run_dir, workers, max_roots, pool_factory) -> dict:
     run, plan = load_run(run_dir)
+    if run["stage"] == "B":
+        preflight(run, plan)
     invocation = f"{os.getpid()}-{time.time_ns()}"
     take_ownership(run_dir, invocation)
     state = recover(run_dir, run, plan)
     # the technical threshold, from validated committed attempts, before any dispatch
-    _technical_halt(run_dir, state["technical"], None)
+    _technical_halt(run_dir, state["technical"], None, run["stop_conditions"]["technical_halt"])
     _log(
         run_dir,
         f"recovery: {len(state['complete'])} complete, {len(state['pending'])} pending, "
