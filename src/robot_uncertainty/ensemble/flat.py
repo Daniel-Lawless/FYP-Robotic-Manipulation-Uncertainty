@@ -7,7 +7,6 @@ process-wide setting; configure_runtime() does that for the scientific entry poi
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import math
 from dataclasses import dataclass, field
@@ -247,6 +246,8 @@ def train_member(
     """Fit one member from scratch: BCEWithLogits on y, Adam, every training example once per
     epoch in a fresh permutation (the partial last batch included), validation BCE after each
     epoch without gradients, and the best epoch's weights restored."""
+    from robot_uncertainty.ensemble.fit import fit_model  # the shared loop (fit.py)
+
     torch = _torch()
     x = torch.as_tensor(np.asarray(x_train, np.float64))
     y = torch.as_tensor(np.asarray(y_train, np.float64))
@@ -255,37 +256,29 @@ def train_member(
     if len(x) == 0 or len(xv) == 0:
         raise ValueError("empty training or validation population")
     model = make_member(seeds["init_seed"], width)
-    optimiser = torch.optim.Adam(
-        model.parameters(), lr=lr, betas=ADAM_BETAS, eps=ADAM_EPS, weight_decay=weight_decay
-    )
     loss_fn = torch.nn.BCEWithLogitsLoss()
-    order = torch.Generator(device="cpu").manual_seed(seeds["order_seed"])
-    stopping = EarlyStopping(patience=patience, max_epochs=max_epochs)
-    best_state = copy.deepcopy(model.state_dict())
-    fit = MemberFit({}, 0, 0, "", math.inf, seeds=dict(seeds))
-    for epoch in range(1, max_epochs + 1):
-        model.train()
-        total = 0.0
-        for batch in epoch_batches(len(x), batch_size, order):
-            optimiser.zero_grad()
-            loss = loss_fn(logits(model, x[batch]), y[batch])
-            loss.backward()
-            optimiser.step()
-            total += loss.item() * len(batch)
-        model.eval()
-        with torch.no_grad():
-            val = loss_fn(logits(model, xv), yv).item()
-        fit.train_loss.append(total / len(x))
-        fit.validation_loss.append(val)
-        if stopping.update(epoch, val):
-            best_state = copy.deepcopy(model.state_dict())
-        if stopping.stop_reason:
-            break
-    model.load_state_dict(best_state)
-    fit.state_dict = {k: v.detach().clone() for k, v in model.state_dict().items()}
-    fit.best_epoch, fit.epochs_run = stopping.best_epoch, epoch
-    fit.stop_reason, fit.best_validation_loss = stopping.stop_reason, stopping.best
-    return fit
+    result = fit_model(
+        model,
+        n_train=len(x),
+        batch_loss=lambda batch: loss_fn(logits(model, x[batch]), y[batch]),
+        validation_loss=lambda: loss_fn(logits(model, xv), yv).item(),
+        order_seed=seeds["order_seed"],
+        batch_size=batch_size,
+        lr=lr,
+        weight_decay=weight_decay,
+        patience=patience,
+        max_epochs=max_epochs,
+    )
+    return MemberFit(
+        result.state_dict,
+        result.best_epoch,
+        result.epochs_run,
+        result.stop_reason,
+        result.best_validation_loss,
+        result.train_loss,
+        result.validation_loss,
+        seeds=dict(seeds),
+    )
 
 
 def load_member(state_dict: dict, width: int = 64):
