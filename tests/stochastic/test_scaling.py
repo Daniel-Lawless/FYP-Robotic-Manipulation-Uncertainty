@@ -168,6 +168,35 @@ def test_make_task_binds_the_same_units_as_before(tmp_path):
         assert task == running.make_task(tmp_path, run, plan, root["root_id"], [], "inv")
 
 
+def test_a_non_formal_task_never_reads_technical_approvals(tmp_path, monkeypatch):
+    """Stages A, B and D (historical): no approval is read, with or without a supplied
+    collection, and the task is the one built before."""
+    plan = _plans()["D"]
+    idx = validate.stage_index(plan)
+    run = {
+        "plan_dir": "p",
+        "plan_sha256": "s",
+        "run_id": "r",
+        "implementation_id": "i",
+        "mode": "diagnostic",
+        "stage": "D",
+        "stop_conditions": {"technical_halt": 0},
+    }
+    (tmp_path / validate.APPROVALS).mkdir()
+
+    def refuse(*a, **k):
+        raise AssertionError("a non-formal stage read technical approvals")
+
+    monkeypatch.setattr(validate, "required_units", refuse)
+    monkeypatch.setattr(validate, "approved_technical", refuse)
+    rid = idx.roots[0]["root_id"]
+    task = running.make_task(tmp_path, run, plan, rid, [], "inv", idx)
+    assert task["technical_approved"] == [] and not task["formal"]
+    assert task == running.make_task(
+        tmp_path, run, plan, rid, [], "inv", idx, technical_approved=[]
+    )
+
+
 # --- main scale -----------------------------------------------------------------------------
 
 

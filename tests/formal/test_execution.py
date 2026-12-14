@@ -1,5 +1,6 @@
 """The formal stages through the unchanged runner, with scripted attempts."""
 
+import concurrent.futures as cf
 import contextlib
 import json
 import os
@@ -178,8 +179,11 @@ def test_a_second_technical_failure_halts_again(rig, tmp_path):
     running.approve_technical(run_dir, units[:1], "first")
     S.execute(run_dir)
     assert (run_dir / "HALTED.json").exists()
+    # the new failure suspends the run although an earlier one is approved
+    assert json.loads((run_dir / "HALTED.json").read_bytes())["unit_id"] == units[1]
     running.approve_technical(run_dir, units[1:], "second")
     assert S.execute(run_dir)["complete"]
+    assert rig.script.calls[units[0]] == rig.script.calls[units[1]] == 1
 
 
 def halted_run(rig, tmp_path, units):
@@ -749,3 +753,154 @@ def test_an_interruption_before_every_marker_is_published_is_reconciled(rig, tmp
     assert rig.script.calls[a] == rig.script.calls[b] == 1
     run, plan = running.load_run(run_dir)
     validate.validate_aggregate(run_dir, run, plan)
+
+
+# Approval validation per invocation
+
+
+class Captured:
+    """A pool that records every dispatched task and executes nothing."""
+
+    def __init__(self):
+        self.tasks = []
+
+    def __call__(self, workers):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def submit(self, fn, task):
+        assert fn is running.execute_shard
+        self.tasks.append(task)
+        future = cf.Future()
+        future.set_result({"status": "stopped", "root_id": task["root_id"], "reason": "captured"})
+        return future
+
+
+def counted_required_units(monkeypatch):
+    calls = []
+    real = validate.required_units
+
+    def counted(plan, index=None):
+        calls.append(plan["plan_sha256"] if "plan_sha256" in plan else None)
+        return real(plan, index)
+
+    monkeypatch.setattr(validate, "required_units", counted)
+    return calls
+
+
+class Forbidden(Exception):
+    pass
+
+
+def forbid(monkeypatch, *names):
+    def refuse(*a, **k):
+        raise Forbidden
+
+    for name in names:
+        monkeypatch.setattr(validate, name, refuse)
+
+
+def dispatch(run_dir, max_roots, calls):
+    """The tasks one execute invocation dispatches, and its required_units evaluations."""
+    pool = Captured()
+    del calls[:]
+    out = running.execute(run_dir, 1, max_roots, pool_factory=pool)
+    assert not out["complete"] and out["dispatched"] == len(pool.tasks)
+    return pool.tasks, len(calls)
+
+
+@pytest.mark.parametrize("approved_first", [False, True], ids=["no approvals", "approved"])
+def test_formal_dispatch_validates_approvals_once_whatever_the_pending_roots(
+    rig, tmp_path, monkeypatch, approved_first
+):
+    """Task construction evaluated required_units (a scan of every root of the stage) once
+    per pending root: quadratic in the roots before the first dispatch. Now it is evaluated
+    once per invocation when approvals exist, never when none do, and every invocation
+    validates again."""
+    unit = free_units(rig.plan, "C", 1)[0]
+    if approved_first:
+        run_dir = halted_run(rig, tmp_path, [unit])
+        running.approve_technical(run_dir, [unit], "owner note")
+    else:
+        run_dir = tmp_path / "C"
+        running.create_run_verified(rig.dir, run_dir, "diagnostic", 1, "C")
+    run, view = running.load_run(run_dir)
+    expected = [unit] if approved_first else []
+    assert running.approved(run_dir, run, view) == expected
+    calls = counted_required_units(monkeypatch)
+    one, n_one = dispatch(run_dir, 1, calls)
+    every, n_every = dispatch(run_dir, None, calls)
+    assert len(one) == 1 and len(every) >= 3  # the pending roots grow; the scans do not
+    assert n_one == n_every == (1 if approved_first else 0)
+    assert all(t["technical_approved"] == expected for t in every)
+    if not approved_first:  # identical to standalone construction (nothing committed yet)
+        assert all(
+            t == running.make_task(run_dir, run, view, t["root_id"], [], t["invocation"])
+            for t in every
+        )
+    # recalculated by the next invocation: an approval revoked on disk is no longer granted
+    if approved_first:
+        os.unlink(approvals(run_dir)[0])
+        assert dispatch(run_dir, None, calls) == ([], 1)  # suspended before any dispatch
+        halted = json.loads((run_dir / "HALTED.json").read_bytes())
+        assert halted["reason"] == "1 technical failures > 0" and halted["unit_id"] is None
+
+
+def test_without_an_approvals_folder_nothing_scans_the_stage(rig, tmp_path, monkeypatch):
+    run_dir = tmp_path / "C"
+    running.create_run_verified(rig.dir, run_dir, "diagnostic", 1, "C")
+    run, view = running.load_run(run_dir)
+    rid = validate.stage_index(view).roots[0]["root_id"]
+    forbid(monkeypatch, "required_units", "approved_technical")
+    assert running.approved(run_dir, run, view) == []
+    assert running.make_task(run_dir, run, view, rid, [], "inv")["technical_approved"] == []
+    (run_dir / validate.APPROVALS).mkdir()  # a present folder is always validated in full
+    with pytest.raises(Forbidden):
+        running.approved(run_dir, run, view)
+
+
+def test_a_supplied_approval_collection_is_reused_and_none_still_validates(
+    rig, tmp_path, monkeypatch
+):
+    unit = free_units(rig.plan, "C", 1)[0]
+    run_dir = halted_run(rig, tmp_path, [unit])
+    running.approve_technical(run_dir, [unit], "owner note")
+    run, view = running.load_run(run_dir)
+    rid = validate.stage_index(view).roots[-1]["root_id"]
+    calls = counted_required_units(monkeypatch)
+    standalone = running.make_task(run_dir, run, view, rid, [], "inv")  # None: validated here
+    assert standalone["technical_approved"] == [unit] and len(calls) == 1
+    forbid(monkeypatch, "required_units", "approved_technical")
+    supplied = running.make_task(run_dir, run, view, rid, [], "inv", technical_approved=[unit])
+    assert supplied == standalone
+    empty = running.make_task(run_dir, run, view, rid, [], "inv", technical_approved=[])
+    assert empty["technical_approved"] == []  # empty is a collection, not a request to compute
+    assert empty == {**standalone, "technical_approved": []}
+
+
+@pytest.mark.parametrize("fault", ["malformed", "another run", "required comparison"])
+def test_an_invalid_approval_is_refused_before_any_task_is_built(rig, tmp_path, monkeypatch, fault):
+    units = free_units(rig.plan, "C", 1)
+    run_dir = halted_run(rig, tmp_path, units)
+    record = running.approve_technical(run_dir, units, "owner note")
+    path = approvals(run_dir)[0]
+    path.chmod(0o644)
+    bad = dict(record)
+    if fault == "malformed":
+        del bad["reference"]
+    elif fault == "another run":
+        bad["run_id"] = "0" * 64
+    else:  # protocol 31.3: never waivable, however the approval was published
+        real = validate.required_units
+        monkeypatch.setattr(validate, "required_units", lambda p, i=None: real(p, i) | set(units))
+    path.write_text(json.dumps(bad))
+    built = []
+    monkeypatch.setattr(running, "make_task", lambda *a, **k: built.append(a))
+    with pytest.raises(validate.EvidenceError, match="does not validate"):
+        running.execute(run_dir, 1, pool_factory=never)
+    assert built == []

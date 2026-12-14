@@ -221,6 +221,8 @@ def approved(run_dir: Path, run: dict, plan: dict, index=None) -> list[str]:
     leave a required repeat comparison unavailable)."""
     if run.get("stage") not in validate.FORMAL_STAGES:
         return []
+    if not (Path(run_dir) / validate.APPROVALS).is_dir():
+        return []  # nothing approved: no scan of every root's required comparisons
     return sorted(validate.approved_technical(run_dir, run, validate.required_units(plan, index)))
 
 
@@ -321,7 +323,11 @@ def make_task(
     committed: list[dict],
     invocation: str,
     index: validate.StageIndex | None = None,
+    *,
+    technical_approved: list[str] | None = None,
 ) -> dict:
+    """technical_approved: the run's validated approvals (approved()), as _execute computes
+    them once per invocation; None validates them here. An empty list is a collection."""
     idx = validate._index(plan, index)
     root = idx.by_id[root_id]
     return {
@@ -341,7 +347,9 @@ def make_task(
         else None,
         "stage_sha256": run.get("stage_definition_sha256"),
         "technical_halt": technical_limit(run_dir, run),
-        "technical_approved": approved(run_dir, run, plan, idx),
+        "technical_approved": approved(run_dir, run, plan, idx)
+        if technical_approved is None
+        else list(technical_approved),
         "formal": run.get("stage") in validate.FORMAL_STAGES,
     }
 
@@ -1330,10 +1338,13 @@ def _execute(run_dir, workers, max_roots, pool_factory, verified=None) -> dict:
     take_ownership(run_dir, invocation)
     idx = validate.stage_index(plan)  # once per invocation: every per-root lookup uses it
     state = recover(run_dir, run, plan, idx)
+    # the owner's approvals, validated once per invocation (never cached across invocations)
+    # and reused by the threshold and every task; workers still count markers as they commit
+    technical_approved = approved(run_dir, run, plan, idx)
     # the technical threshold, from validated committed attempts, before any dispatch
     _technical_halt(
         run_dir,
-        len(set(state["technical_units"]) - set(approved(run_dir, run, plan, idx))),
+        len(set(state["technical_units"]) - set(technical_approved)),
         None,
         technical_limit(run_dir, run),
     )
@@ -1345,7 +1356,16 @@ def _execute(run_dir, workers, max_roots, pool_factory, verified=None) -> dict:
     )
     pending = state["pending"][:max_roots] if max_roots is not None else state["pending"]
     tasks = deque(
-        make_task(run_dir, run, plan, rid, state["committed"][rid], invocation, idx)
+        make_task(
+            run_dir,
+            run,
+            plan,
+            rid,
+            state["committed"][rid],
+            invocation,
+            idx,
+            technical_approved=technical_approved,
+        )
         for rid in pending
     )
     started = time.time()
