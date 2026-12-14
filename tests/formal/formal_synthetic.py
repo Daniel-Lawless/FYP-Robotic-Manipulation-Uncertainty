@@ -169,6 +169,60 @@ def resealed_plan(source, target, name, change):
     return target
 
 
+def shift_first_alpha(package: dict) -> None:
+    """Adds 0.25 to the first fitted floating-point alpha of a calibration package's strategies,
+    depth first in document order."""
+
+    def first(value):
+        if isinstance(value, dict):
+            if isinstance(value.get("alpha"), float):
+                return value
+            values = value.values()
+        elif isinstance(value, list):
+            values = value
+        else:
+            return None
+        return next((c for v in values if (c := first(v)) is not None), None)
+
+    coefficients = first(package["strategies"])
+    if coefficients is None:
+        raise AssertionError("the calibration package has no fitted alpha to alter")
+    coefficients["alpha"] += 0.25
+
+
+# --- calibration populations --------------------------------------------------------------------
+
+
+def population_data(name="ood", per_count=130, seed=0, informative=0.0, study=None):
+    """A calibration population with genuine ensemble arithmetic. informative > 0 makes the
+    members' disagreement predict failures beyond their mean (0: it carries no information)."""
+    from robot_uncertainty.ensemble.signals import log_mean_probabilities, signals
+    from robot_uncertainty.formal.calibration import CalibrationData
+
+    rng = np.random.default_rng(seed)
+    counts = np.repeat([6, 7, 8] if name == "ood" else range(5), per_count)
+    n = len(counts)
+    logit = rng.normal(-0.6, 1.5, (n, 1)) + rng.normal(0, 1.3, (n, 2))  # failure logit
+    spread = rng.gamma(2.0, 0.35, (n, 2))
+    z = -logit[:, None, :, None] + rng.normal(0, 0.15, (n, 5, 2, 1))
+    z = z + spread[:, None, :, None] * rng.normal(0, 1, (n, 5, 2, 5))
+    true = logit + informative * (spread - 0.7)
+    y = (rng.random((n, 2)) > 1 / (1 + np.exp(-true))).astype(float)
+    flat = z.reshape(-1, 5)
+    log_p, log_f = log_mean_probabilities(flat)
+    shape = (n, 5, 2)
+    return CalibrationData(
+        name,
+        study or f"syn_{name}",
+        tuple(f"{name}-{i:05d}" for i in range(n)),
+        counts,
+        log_p.reshape(shape),
+        log_f.reshape(shape),
+        signals(flat)["u_epi"].reshape(shape),
+        y,
+    )
+
+
 # --- instruments --------------------------------------------------------------------------------
 
 
