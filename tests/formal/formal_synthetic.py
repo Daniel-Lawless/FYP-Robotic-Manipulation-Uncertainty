@@ -167,3 +167,29 @@ def resealed_plan(source, target, name, change):
         lines.append(f"{planning.sha256_bytes((target / n).read_bytes())}  {n}\n")
     (target / "SHA256SUMS").write_text("".join(lines))
     return target
+
+
+# --- instruments --------------------------------------------------------------------------------
+
+
+class SyntheticModel:
+    """Five by five deterministic functions of the real relational features. Members spread more
+    as distractors accumulate near the grasp, and a little with every one present."""
+
+    synthetic = True
+    identity = {"synthetic": "test model 1"}
+
+    def member_logits(self, inputs):
+        from robot_uncertainty.ensemble.relational_features import build_features
+
+        f = build_features(inputs)
+        d = np.hypot(f.relations[..., 0], f.relations[..., 1])
+        near = np.where(f.relation_mask, np.exp(-d / 0.08), 0.0).sum(axis=1)
+        offset = np.sin(137.0 * f.context[:, 0] + 91.0 * f.context[:, 29])
+        base = 2.6 - 5.0 * near + 0.8 * offset
+        spread = 0.15 + 0.06 * f.count + 1.2 * near
+        k = np.arange(25).reshape(5, 5)
+        phase = 53.0 * f.context[:, 1] + 29.0 * f.context[:, 29]
+        noise = np.sin(phase[:, None, None] + 2.399 * k) + 0.4 * np.cos(1.7 * k)
+        z = base[:, None, None] + spread[:, None, None] * noise
+        return z, {"count_outside_training_range": f.count > 4, "any": f.count > 4}
