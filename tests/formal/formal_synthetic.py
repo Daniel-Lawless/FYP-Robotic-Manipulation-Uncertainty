@@ -368,3 +368,105 @@ def build_world(root, monkeypatch, spec=WORLD, workers=3):
         evaluation=evaluation, calibration=calibration,
         paths=(plan_dir, root / "R", root / "K", root / "evaluation", root / "package"),
     )  # fmt: skip
+
+
+# --- analysis inputs without a plan or run ---------------------------------------------------
+
+STUDY = "mini"
+
+
+class Package:
+    """Risk-only and augmented failure probabilities that differ by a known amount."""
+
+    sha256 = "package"
+    content = {
+        "bindings": {"plan_identity": "plan", "model": {"m": 1}},
+        "strategies": {
+            s: {
+                "repetitions": [
+                    {
+                        "intervention": {
+                            "cutoffs": {
+                                c: [
+                                    {"budget": b, "cutoff": 0.3 - b, "fraction": 0.5}
+                                    for b in config.BUDGETS
+                                ]
+                                for c in ("risk_only", "augmented")
+                            }
+                        }
+                    }
+                ]
+                * 5
+            }
+            for s in ("ood", "id")
+        },
+    }
+
+    def __init__(self, shift):
+        self.shift = shift
+
+    def failure(self, strategy, purpose, comparator, log_success, log_failure, u_epi):
+        f = np.clip(np.exp(log_failure), 0.02, 0.98)
+        return np.clip(f + self.shift * u_epi, 0.01, 0.99) if comparator == "augmented" else f
+
+
+def mini(per_count=(6, 5, 4), seed=0, missing=(), shift=2.0, names=None):
+    """Roots at D6 to D8, every third one with one eligible action, with random predictions and
+    labels, as analysis.Inputs."""
+    from robot_uncertainty.formal import analysis, instruments, outcomes
+
+    rng = np.random.default_rng(seed)
+    roots, controlled, keys, units = [], [], [], {}
+    for count, n in zip((6, 7, 8), per_count, strict=True):
+        for i in range(n):
+            rid = (names or "d{}-{:03d}").format(count, i)
+            roots.append({"root_id": rid, "role": "representative", "count": count})
+            keys += [(rid, 0), (rid, 1)]
+            for slot in (0, 1) if i % 3 else (i % 2,):
+                scene = f"{rid}-keep{slot}"
+                controlled.append(
+                    {
+                        "parent_root_id": rid,
+                        "parent_count": count,
+                        "slot": slot,
+                        "scene_id": scene,
+                    }
+                )
+                keys.append((scene, slot))
+            for scene, slot in keys[-4 if i % 3 else -3 :]:
+                for j in (0, 1):
+                    eid = f"{scene}/{slot}/{j}"
+                    units[eid] = {
+                        "scene_id": scene,
+                        "slot": slot,
+                        "rollout": j,
+                        "execution_id": eid,
+                    }
+    n = len(keys)
+    arrays, _ = instruments.derived_signals(rng.normal(0, 1.2, (n, 5, 5)))
+    slot = np.array([k[1] for k in keys])
+    arrays |= {
+        "scene_id": np.array([k[0] for k in keys]),
+        "parent_root_id": np.array([k[0].split("-keep")[0] for k in keys]),
+        "slot": slot,
+        "is_baseline": slot == 0,
+        "p_geometric": rng.uniform(0.01, 0.99, n),
+    }
+    predictions = instruments.Predictions(
+        {"bindings": {"plan_identity": "plan"}, "model": {"m": 1}},
+        arrays,
+        "predictions",
+        {k: i for i, k in enumerate(keys)},
+    )
+    labels = {e: int(rng.random() < 0.6) for e in units}
+    labels.update(dict.fromkeys(missing))
+    evidence = outcomes.Evidence(
+        units, labels, {"R": {"formal": {"prerequisite": {"sha256": "package"}}}}, []
+    )
+    plan = {
+        "plan_identity": "plan",
+        "spec": {"study": STUDY},
+        "roots": roots,
+        "controlled": controlled,
+    }
+    return analysis.Inputs.bind(NS(plan=plan), predictions, Package(shift), evidence)
