@@ -113,6 +113,7 @@ from robot_uncertainty.stochastic.validate import (  # noqa: F401  (re-exported)
 
 STAGES = validate.STAGES
 STAGE_FILE = "stage.json"
+FROZEN_STAGES = ("B", *validate.FORMAL_STAGES)  # defined apart from the plan's own stage
 MODES = ("scientific", "diagnostic")
 FATAL_TYPES = (
     decision.DecisionMismatch,
@@ -208,6 +209,24 @@ def technical_count(run_dir: Path) -> int:
     """Committed technical markers; temporary files (leading '.') are not markers."""
     folder = Path(run_dir) / "technical"
     return sum(not n.startswith(".") for n in os.listdir(folder)) if folder.is_dir() else 0
+
+
+def technical_limit(run_dir: Path, run: dict) -> int:
+    """The run's threshold on unapproved committed technical failures."""
+    return run["stop_conditions"]["technical_halt"]
+
+
+def approved(run_dir: Path, run: dict, plan: dict, index=None) -> list[str]:
+    """The owner-approved technical failures of a formal run (validated by identity; none may
+    leave a required repeat comparison unavailable)."""
+    if run.get("stage") not in validate.FORMAL_STAGES:
+        return []
+    return sorted(validate.approved_technical(run_dir, run, validate.required_units(plan, index)))
+
+
+def unapproved_count(run_dir: Path, approved_units) -> int:
+    """Committed technical failures the owner has not approved (by unit identity)."""
+    return len(validate.technical_markers(run_dir) - set(approved_units))
 
 
 def _technical_halt(run_dir: Path, n: int, unit_id: str | None, limit: int) -> None:
@@ -317,9 +336,13 @@ def make_task(
         "implementation_id": run["implementation_id"],
         "mode": run["mode"],
         "invocation": invocation,
-        "stage_file": str(Path(run_dir) / STAGE_FILE) if run.get("stage") == "B" else None,
+        "stage_file": str(Path(run_dir) / STAGE_FILE)
+        if run.get("stage") in FROZEN_STAGES
+        else None,
         "stage_sha256": run.get("stage_definition_sha256"),
-        "technical_halt": run["stop_conditions"]["technical_halt"],
+        "technical_halt": technical_limit(run_dir, run),
+        "technical_approved": approved(run_dir, run, plan, idx),
+        "formal": run.get("stage") in validate.FORMAL_STAGES,
     }
 
 
@@ -533,8 +556,16 @@ def _execute_shard(task: dict, current: dict) -> dict:
             marker.parent.mkdir(exist_ok=True)
             _write_new(marker, b"")
             _technical_halt(
-                run_dir, technical_count(run_dir), unit["unit_id"], task["technical_halt"]
+                run_dir,
+                unapproved_count(run_dir, task["technical_approved"]),
+                unit["unit_id"],
+                task["technical_halt"],
             )
+            if task["formal"] and validate.in_required_comparison(units, unit):
+                raise _Fatal(  # protocol 31.3: not a missing label the owner can approve
+                    f"{unit['unit_id']}: a committed technical failure leaves a required "
+                    "repeat comparison unavailable; scientific collection is suspended"
+                )
     if not (d / "COMPLETE.json").exists():
         attempts = validate.read_attempts(d, units)
         run = {"plan_sha256": task["plan_sha256"], "run_id": task["run_id"]}
@@ -588,18 +619,19 @@ def _commit_attempt(d, unit, s, payload, timing, task, started) -> None:
 
 
 def _base_summary(unit: dict) -> dict:
-    return {k: unit[k] for k in validate.UNIT_FIELDS}
+    return {k: unit[k] for k in validate.unit_fields(unit)}
 
 
 def _attempt(task, ctx, unit) -> tuple[dict, object, bytes | None, dict]:
     """Execute one planned attempt: (summary without retention, record, encoded record,
     timing). Raises _Fatal when the execution is not the planned one."""
-    rid, slot = unit["root_id"], unit["slot"]
+    slot = unit["slot"]
     action, planned_action = ctx["actions"][slot]
     perturbation = None
     if unit["kind"] != "reference":
         planned = ctx["root"]["perturbations"][unit["rollout"]]
-        perturbation = planning.draw(ctx["spec"], rid, unit["rollout"])
+        key_spec, key_root = validate.seed_source(ctx["spec"], ctx["root"])
+        perturbation = planning.draw(key_spec, key_root, unit["rollout"])
         if not (
             perturbation.perturbation_id == unit["perturbation_id"]
             and perturbation.perturbation_id == planned["perturbation_id"]
@@ -714,9 +746,14 @@ def _log(run_dir: Path, message: str) -> None:
 
 
 def verify_any_plan(plan_dir: Path) -> tuple[dict, str]:
-    """Verify a frozen plan of either kind: the stochastic master plan (plan.verify_plan)
-    or a development dataset's (devplan.verify_plan)."""
+    """Verify a frozen plan of any kind: the stochastic master plan (plan.verify_plan), a
+    development dataset's (devplan.verify_plan) or a formal evaluation's
+    (formal.population.verify_plan)."""
     plan, _ = planning.load_plan(Path(plan_dir))
+    if plan.get("plan_kind") == "formal_evaluation":
+        from robot_uncertainty.formal import population
+
+        return population.verify_plan(Path(plan_dir))
     if devplan.is_dev_plan(plan):
         return devplan.verify_plan(Path(plan_dir), log=lambda m: None)
     return planning.verify_plan(Path(plan_dir), log=lambda m: None)
@@ -783,9 +820,13 @@ def create_run(
     workers: int,
     stage: str = "A",
     stage_a_run: Path | None = None,
+    prerequisite: Path | None = None,
+    formal_inputs: dict | None = None,
 ) -> dict:
     """create_run_verified without the VerifiedPlan."""
-    return create_run_verified(plan_dir, run_dir, mode, workers, stage, stage_a_run)[0]
+    return create_run_verified(
+        plan_dir, run_dir, mode, workers, stage, stage_a_run, prerequisite, formal_inputs
+    )[0]
 
 
 def create_run_verified(
@@ -795,26 +836,37 @@ def create_run_verified(
     workers: int,
     stage: str = "A",
     stage_a_run: Path | None = None,
+    prerequisite: Path | None = None,
+    formal_inputs: dict | None = None,
 ) -> tuple[dict, VerifiedPlan | None]:
     """(run, the VerifiedPlan execute may reuse in the same invocation). Verify the plan,
     check the implementation and create the run directory. Stage B also validates the
     Stage A run completely (shards, records, aggregate), checks the physical contract
     against its retained identities, and freezes the Stage B definition before any
-    execution."""
+    execution. The formal stages (C, R, K) follow formal.execution's order: prerequisite is
+    the frozen calibration package for R and the complete Stage R run for K; formal_inputs
+    holds the physical compatibility record and (R) the accepted calibration freeze digest."""
     if mode not in MODES:
         raise RunError(f"mode must be one of {MODES}")
     if stage not in STAGES or (stage == "B") != (stage_a_run is not None):
         raise RunError("stage must be A, D, or B with the validated Stage A run it extends")
+    formal = stage in validate.FORMAL_STAGES
+    if (prerequisite is not None or formal_inputs) and not formal:
+        raise RunError("only a formal stage takes a prerequisite")
     plan_dir = Path(plan_dir).resolve()
     inputs = {"frozen plan": plan_dir}
     if stage_a_run is not None:
         inputs["Stage A run"] = Path(stage_a_run)
+    if prerequisite is not None:
+        inputs["prerequisite"] = Path(prerequisite)
     run_dir = validate.outside_inputs(run_dir, inputs)  # before anything is written
     if run_dir.exists() and any(run_dir.iterdir()):
         raise RunError(f"{run_dir} exists and is not empty: resume it instead")
     plan, plan_sha, verified = _verify(plan_dir)
     if devplan.is_dev_plan(plan) != (stage == "D"):
         raise RunError("a development plan executes as stage D, and stage D only one")
+    if (plan.get("plan_kind") == "formal_evaluation") != formal:
+        raise RunError("a formal plan executes as stages C, R and K, and they only one")
     compat = plan["roots"][0]["snapshot"]["compatibility_id"]
     identity = replay.execution_identity(compat)
     bound = {}
@@ -828,6 +880,13 @@ def create_run_verified(
                 f"A's: {bound['compatibility']['problems']}"
             )
         plan = validate.stage_view(plan, definition)
+    if formal:
+        from robot_uncertainty.formal import execution
+
+        bound = execution.bind(
+            stage, plan, plan_sha, prerequisite, mode, run_dir, identity, verified, formal_inputs
+        )
+        plan = validate.stage_view(plan, validate.derived_stage(plan, stage))
     idx = validate.stage_index(plan)
     units = schedule(plan, idx)
     threads = {k: os.environ.get(k) for k in replay.THREAD_VARIABLES}
@@ -841,13 +900,17 @@ def create_run_verified(
             problems.append(f"thread variables must all be 1: {threads}")
         studies = {"A": planning.STUDY.study, "B": planning.STUDY.study}
         studies["D"] = devplan.M3_DEV.study
+        if formal:
+            from robot_uncertainty.formal import config
+
+            studies[stage] = config.FORMAL.study
         if plan["spec"]["study"] != studies[stage]:
             problems.append("a scientific run executes the study plan only")
         if problems:
             raise RunError(f"a scientific run is refused: {problems}")
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "shards").mkdir()
-    if stage == "B":  # frozen before any execution; bound by hash in run.json
+    if stage in FROZEN_STAGES:  # frozen before any execution; bound by hash in run.json
         _write_once(run_dir / STAGE_FILE, plan["stage"])
         os.chmod(run_dir / STAGE_FILE, 0o444)
         bound["stage_definition_sha256"] = planning.sha256_bytes(
@@ -876,9 +939,12 @@ def create_run_verified(
         "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         **bound,
     }
-    run["run_id"] = digest(
-        {k: run[k] for k in ("plan_sha256", "schedule_sha256", "stage", "mode", "created")}
-    )
+    if formal:  # the run's binding, reproduced on every reopening (execution.check_binding)
+        run["binding_sha256"] = binding_digest(run)
+        # One-second creation times do not separate two runs of one plan and stage, so a formal
+        # run's id also takes a nonce: an approval or a Stage K names exactly one run.
+        run["instance"] = os.urandom(16).hex()
+    run["run_id"] = run_identity(run)
     _write_once(run_dir / "run.json", run)
     _log(
         run_dir,
@@ -909,18 +975,47 @@ def load_run_verified(
     plan, plan_sha, verified = verified_plan(Path(run["plan_dir"]), verified)
     if plan_sha != run["plan_sha256"]:
         raise RunError(f"the plan {plan_sha[:12]} is not the run's {run['plan_sha256'][:12]}")
-    if run.get("stage") == "B":
+    if run.get("stage") in FROZEN_STAGES:
         data = (run_dir / STAGE_FILE).read_bytes()
         if planning.sha256_bytes(data) != run["stage_definition_sha256"]:
-            raise RunError("stage.json is not the run's frozen Stage B definition")
-        if json.loads(data) != validate.stage_b_definition(plan):
-            raise RunError("stage.json is not the plan's Stage B")
+            raise RunError(f"stage.json is not the run's frozen Stage {run['stage']} definition")
+        if json.loads(data) != validate.derived_stage(plan, run["stage"]):
+            raise RunError(f"stage.json is not the plan's Stage {run['stage']}")
         plan = validate.stage_view(plan, json.loads(data))
     if validate.stage_definition(plan)["stage"] != run.get("stage"):
         raise RunError(f"the plan's stage is not the run's stage {run.get('stage')!r}")
-    if digest(schedule(plan)) != run["schedule_sha256"]:
+    units = schedule(plan)
+    if digest(units) != run["schedule_sha256"]:
         raise RunError("the schedule is not the run's")
+    if run.get("stage") in validate.FORMAL_STAGES:
+        from robot_uncertainty.formal import execution
+
+        roots = [r["root_id"] for r in validate.stage_index(plan).roots]
+        if run.get("units") != len(units) or run.get("roots") != roots:
+            raise RunError("run.json does not describe the plan's stage")
+        execution.check_binding(run, plan)
     return run, plan, verified
+
+
+def run_identity(run: dict) -> str:
+    """The run id, from the fields it is made of (reconstructed on every formal reopening). The
+    instance nonce enters only when recorded: the earlier runs' ids are unchanged."""
+    fields = ("plan_sha256", "schedule_sha256", "stage", "mode", "created")
+    if "instance" in run:
+        fields += ("instance",)
+    return digest({k: run.get(k) for k in fields})
+
+
+BINDING_FIELDS = (
+    "stage", "mode", "plan_sha256", "study", "schedule_sha256", "units", "roots",
+    "implementation_id", "identity_status_at_start", "stop_conditions", "formal",
+    "stage_definition_sha256",
+)  # fmt: skip
+
+
+def binding_digest(run: dict) -> str:
+    """The digest of everything a formal run is bound to (not its creation time or host)."""
+    return digest({k: run.get(k) for k in BINDING_FIELDS})
 
 
 def _bind_stage_a(a_dir: Path, plan: dict, plan_sha: str, identity) -> tuple[dict, dict]:
@@ -998,6 +1093,7 @@ def recover(run_dir: Path, run: dict, plan: dict, index: validate.StageIndex | N
         "committed": committed,
         "interrupted": interrupted,
         "technical": len(technical),
+        "technical_units": sorted(technical),
     }
 
 
@@ -1037,6 +1133,95 @@ def _preserve_interrupted(run_dir: Path, rid: str, v: dict) -> dict:
         f.flush()
         os.fsync(f.fileno())
     return manifest
+
+
+def approve_technical(run_dir: Path, unit_ids: list[str], reference: str) -> dict:
+    """Record the owner's explicit approval to continue a formal run halted by committed
+    technical failures. unit_ids must be exactly the committed failures not yet approved, and
+    reference says where the approval is recorded. The failures stay permanently missing
+    measurements: nothing is executed again, relabelled or replaced. HALTED.json is moved into
+    the approval's evidence; a FATAL run cannot be approved, and neither can a failure that
+    leaves a required repeat comparison unavailable (protocol 31.3).
+
+    Publication is the approval record, then removal of HALTED.json. If it was interrupted in
+    between, the same decision (the same units and reference) completes it: the published
+    record is kept and nothing else is written. A committed technical attempt whose marker was
+    never published (an interruption while concurrent failures halted the run, so that ordinary
+    recovery cannot run) has its marker reconciled from the validated attempt first, and the
+    decision must name it too; a marker without a committed attempt refuses."""
+    run_dir = Path(run_dir).resolve()
+    if not reference.strip():
+        raise RunError("an approval must reference the owner's decision")
+    lock = _lock(run_dir)
+    try:
+        run, plan = load_run(run_dir)
+        if run["stage"] not in validate.FORMAL_STAGES:
+            raise RunError("only a formal stage's technical halt can be approved")
+        stops = [n for n, _ in validate.stop_records(run_dir)]
+        if stops != ["HALTED.json"]:
+            raise RunError(f"not a technical halt: stop records {stops}")
+        halted = json.loads((run_dir / "HALTED.json").read_bytes())
+        if "technical failures" not in halted["reason"]:
+            raise RunError(f"the run halted for another reason: {halted['reason']}")
+        idx = validate.stage_index(plan)
+        committed, required = [], []
+        for rid in run["roots"]:
+            if not validate.shard_dir(run_dir, rid).exists():
+                continue
+            v = validate.validate_root(run_dir, run, plan, rid, partial=True, index=idx)
+            units = {u["unit_id"]: u for u in v["units"]}
+            committed += v["technical"]
+            required += [
+                u for u in v["technical"] if validate.in_required_comparison(v["units"], units[u])
+            ]
+        markers = validate.technical_markers(run_dir)
+        if markers - set(committed):
+            raise RunError(
+                "technical markers without a committed technical attempt: "
+                f"{sorted(markers - set(committed))}"
+            )
+        for unit in sorted(set(committed) - markers):  # never re-executed: only marked
+            marker = technical_marker(run_dir, unit)
+            marker.parent.mkdir(exist_ok=True)
+            _write_new(marker, b"")
+            _log(run_dir, f"reconciled the technical marker of committed attempt {unit}")
+        folder = run_dir / validate.APPROVALS
+        done = validate.approved_technical(run_dir, run, validate.required_units(plan, idx))
+        open_ = sorted(set(committed) - done)
+        if not open_:  # an interrupted publication: complete the published decision
+            for p in sorted(folder.glob("*.json")):
+                record = json.loads(p.read_bytes())
+                if record["halted"] == halted:
+                    if record["unit_ids"] != sorted(unit_ids) or record["reference"] != reference:
+                        raise RunError(f"the halt was approved by {p.name} with another decision")
+                    os.unlink(run_dir / "HALTED.json")
+                    validate.fsync_dir(run_dir)
+                    _log(run_dir, f"completed the publication of approval {p.name}")
+                    return record
+        if required:
+            raise RunError(
+                f"{required} leave required repeat comparisons unavailable: collection is "
+                "suspended (protocol 31.3) and an approval cannot waive it"
+            )
+        if sorted(unit_ids) != open_:
+            raise RunError(f"the approval must name exactly the open failures {open_}")
+        folder.mkdir(exist_ok=True)
+        approval = {
+            "approval_version": validate.APPROVAL_VERSION,
+            "run_id": run["run_id"],
+            "plan_sha256": run["plan_sha256"],
+            "unit_ids": open_,
+            "reference": reference,
+            "halted": halted,
+            "time": time.time(),
+        }
+        _write_new(folder / f"{time.time_ns()}.json", planning.canonical_json(approval))
+        os.unlink(run_dir / "HALTED.json")
+        validate.fsync_dir(run_dir)
+        _log(run_dir, f"owner approved {len(open_)} technical failures as missing: {reference}")
+        return approval
+    finally:
+        lock.close()
 
 
 def _lock(run_dir: Path):
@@ -1136,12 +1321,22 @@ def _execute(run_dir, workers, max_roots, pool_factory, verified=None) -> dict:
         preflight(run, plan)
     elif run["stage"] == "D":
         development_preflight(run, plan)
+    elif run["stage"] in validate.FORMAL_STAGES:
+        from robot_uncertainty.formal import execution
+
+        development_preflight(run, plan)
+        execution.preflight(run_dir, run, plan, verified)
     invocation = f"{os.getpid()}-{time.time_ns()}"
     take_ownership(run_dir, invocation)
     idx = validate.stage_index(plan)  # once per invocation: every per-root lookup uses it
     state = recover(run_dir, run, plan, idx)
     # the technical threshold, from validated committed attempts, before any dispatch
-    _technical_halt(run_dir, state["technical"], None, run["stop_conditions"]["technical_halt"])
+    _technical_halt(
+        run_dir,
+        len(set(state["technical_units"]) - set(approved(run_dir, run, plan, idx))),
+        None,
+        technical_limit(run_dir, run),
+    )
     _log(
         run_dir,
         f"recovery: {len(state['complete'])} complete, {len(state['pending'])} pending, "

@@ -47,7 +47,11 @@ RUN_VERSION = 2
 # development stage (D) has no fixed size: its threshold is 1% of its own schedule's
 # executions, rounded down (technical_halt; 300 of m3_dev_v1's 30,060).
 TECHNICAL_HALT = {"A": 22, "B": 117}
-STAGES = ("A", "B", "D")
+# The stages of a formal evaluation plan (robot_uncertainty.formal.schedule). They halt on the
+# first committed technical failure: more than 0, plus those the owner has since approved as
+# permanently missing measurements (approved_technical).
+FORMAL_STAGES = ("C", "R", "K")
+STAGES = ("A", "B", "D", *FORMAL_STAGES)
 MIN_FREE_BYTES = 5 * 2**30
 # Full-replay retention beyond the predetermined audit and repeat units: technical failures
 # with a partial record, and these anomalies, the first ANOMALY_CAP per (root, slot, code).
@@ -66,6 +70,9 @@ UNIT_FIELDS = (
     "unit_id", "root_id", "count", "component", "kind", "slot", "is_baseline", "rollout",
     "seed_key", "perturbation", "action_id", "snapshot_id",
 )  # fmt: skip
+# Additional identity of a formal execution: its scientific (or repeat) identity, the family
+# whose draws it shares, and its analysis block.
+FORMAL_UNIT_FIELDS = ("execution_id", "parent_root_id", "block")
 SHARD_ENTRIES = {"attempts", "replays", "INFLIGHT.json", "COMPLETE.json"}
 
 
@@ -102,6 +109,11 @@ def record_presence_problems(s: dict) -> list[str]:
     return [f"has_record {has!r} is not a boolean"]
 
 
+def unit_fields(unit: dict) -> tuple[str, ...]:
+    """The identity fields a summary copies from its planned unit."""
+    return UNIT_FIELDS + (FORMAL_UNIT_FIELDS if "execution_id" in unit else ())
+
+
 def digest(value) -> str:
     return planning.sha256_bytes(planning.canonical_json(value))
 
@@ -110,7 +122,145 @@ def technical_halt(stage: str, units: int) -> int:
     """The stage's technical-failure threshold (more committed technical attempts halt)."""
     if stage == "D":
         return units // 100
+    if stage in FORMAL_STAGES:
+        return 0
     return TECHNICAL_HALT[stage]
+
+
+APPROVALS = "technical-approvals"
+
+
+APPROVAL_VERSION = 2
+APPROVAL_KEYS = {"unit_ids", "reference", "halted", "time"}  # the first (M3.4c) records
+APPROVAL_BINDING = {"approval_version", "run_id", "plan_sha256"}
+
+
+def historical_diagnostic(run: dict) -> bool:
+    """An M3.4c diagnostic run: diagnostic, and created before formal runs recorded their
+    binding digest. Only its approvals may lack the run and plan binding."""
+    return run.get("mode") == "diagnostic" and "binding_sha256" not in run
+
+
+def technical_markers(run_dir: Path) -> set[str]:
+    """The committed technical failures by unit (their markers; temporary files excluded)."""
+    folder = Path(run_dir) / "technical"
+    if not folder.is_dir():
+        return set()
+    return {n.replace("__", "/") for n in os.listdir(folder) if not n.startswith(".")}
+
+
+def approved_technical(run_dir: Path, run: dict, required=frozenset()) -> set[str]:
+    """Units of a formal run whose committed technical failure the owner has approved as a
+    permanently missing measurement (run.approve_technical). They are never executed again.
+
+    Coverage is by identity: every record is well formed, carries the current version and names
+    this exact run and plan (only the M3.4c diagnostic runs' records, historical_diagnostic,
+    are bound by their units alone), refers to its halt, and names only committed technical
+    failures of this run, each in one record only, none of them in a required repeat
+    comparison (required: required_units; protocol 31.3, never waivable). Anything else
+    refuses the run rather than granting an allowance."""
+    folder = Path(run_dir) / APPROVALS
+    if not folder.is_dir():
+        return set()
+    if run.get("stage") not in FORMAL_STAGES:
+        raise EvidenceError("technical approvals exist only in a formal stage")
+    committed = technical_markers(run_dir)
+    out: set[str] = set()
+    for name in sorted(os.listdir(folder)):
+        if name.startswith("."):  # an unpublished temporary file
+            continue
+        try:
+            record = json.loads((folder / name).read_bytes()) if name.endswith(".json") else None
+        except ValueError:
+            record = None
+        problems = approval_problems(record, run, name)
+        units = record.get("unit_ids", []) if isinstance(record, dict) else []
+        if not problems:
+            problems += [f"{u} is approved twice" for u in units if u in out]
+            problems += [
+                f"{u} is not a committed technical failure" for u in units if u not in committed
+            ]
+            problems += [
+                f"{u} leaves a required repeat comparison unavailable: never waivable"
+                for u in units
+                if u in required
+            ]
+        if problems:
+            raise EvidenceError(f"technical approval {name} does not validate: {problems}")
+        out |= set(units)
+    return out
+
+
+def approval_problems(record, run: dict, name: str) -> list[str]:
+    if not name.removesuffix(".json").isdigit() or not isinstance(record, dict):
+        return ["not an approval record"]
+    keys = set(record)
+    allowed = [APPROVAL_KEYS | APPROVAL_BINDING]
+    if historical_diagnostic(run):
+        allowed.append(APPROVAL_KEYS)
+    if keys not in allowed:
+        return [f"fields {sorted(keys)}: an approval names its version, run and plan"]
+    out = []
+    units, halted = record["unit_ids"], record["halted"]
+    if (
+        not isinstance(units, list)
+        or not units
+        or not all(isinstance(u, str) for u in units)
+        or units != sorted(set(units))
+    ):
+        out.append("unit_ids must be a nonempty sorted list of distinct units")
+    if not isinstance(record["reference"], str) or not record["reference"].strip():
+        out.append("no owner decision referenced")
+    if (
+        not isinstance(halted, dict)
+        or "technical failures" not in str(halted.get("reason"))
+        or (halted.get("unit_id") is not None and halted.get("unit_id") not in units)
+    ):
+        out.append("not the record of a technical halt of these units")
+    if not isinstance(record["time"], (int, float)):
+        out.append("time")
+    if APPROVAL_BINDING <= keys and (
+        record["approval_version"] != APPROVAL_VERSION
+        or record["run_id"] != run.get("run_id")
+        or record["plan_sha256"] != run.get("plan_sha256")
+    ):
+        out.append("an approval of another run or plan")
+    return out
+
+
+def required_units(plan: dict, index: StageIndex | None = None) -> set[str]:
+    """Every unit of the plan's stage in a required original-repeat comparison."""
+    idx = _index(plan, index)
+    out = set()
+    for root in idx.roots:
+        units = root_units(plan, root, idx)
+        out |= {u["unit_id"] for u in units if in_required_comparison(units, u)}
+    return out
+
+
+def technical_accounting(run_dir: Path, run: dict, plan: dict, executions, index=None) -> set:
+    """A completed formal stage: its committed technical failures (from the validated shards),
+    their markers and the owner's validated approvals are exactly the same units."""
+    committed = {e["unit_id"] for e in executions if e["status"] == "technical"}
+    markers = technical_markers(run_dir)
+    approved = approved_technical(run_dir, run, required_units(plan, index))
+    if not committed == markers == approved:
+        raise EvidenceError(
+            "the technical failures, their markers and the owner's approvals differ: "
+            f"unmarked {sorted(committed - markers)}, unexplained markers "
+            f"{sorted(markers - committed)}, unapproved {sorted(committed - approved)}"
+        )
+    return committed
+
+
+def in_required_comparison(units: list[dict], unit: dict) -> bool:
+    """unit is a predetermined repeat or the original one reproduces (protocol 31.3)."""
+    if unit["kind"] == "repeat":
+        return True
+    return unit["kind"] == "stochastic" and any(
+        u["kind"] == "repeat" and u["rollout"] == unit["rollout"] and u["slot"] == unit["slot"]
+        for u in units
+    )
 
 
 def stop_policy_problems(run: dict) -> list[str]:
@@ -199,16 +349,36 @@ def stage_b_definition(plan: dict) -> dict:
 
 
 def study_spec(plan: dict):
-    """The plan's study specification: the stochastic pilot's (plan.SPECS) or a development
-    dataset's (devplan.SPECS). Both give the seed key's study and noise label and the
-    Option C scales."""
+    """The plan's study specification: the stochastic pilot's (plan.SPECS), a development
+    dataset's (devplan.SPECS) or a formal evaluation's (formal.config.SPECS). The first two
+    give the seed key's study and noise label and the Option C scales; seed_source gives a
+    formal scene's."""
     from robot_uncertainty.stochastic import devplan
 
     study = plan["spec"]["study"]
+    if plan.get("plan_kind") == "formal_evaluation":
+        from robot_uncertainty.formal import config
+
+        if study not in config.SPECS:
+            raise RunError(f"unknown formal study {study!r}")
+        return config.SPECS[study]
     spec = devplan.SPECS.get(study) if devplan.is_dev_plan(plan) else planning.SPECS.get(study)
     if spec is None:
         raise RunError(f"unknown study {study!r}")
     return spec
+
+
+def seed_source(spec, root: dict) -> tuple:
+    """(namespace, root id) of a root's perturbation key. A formal scene draws from its parent
+    family's key in the family's study, whatever the scene; every other root from its own."""
+    if "seed_root_id" in root:
+        return spec.namespace(root["seed_study"]), root["seed_root_id"]
+    return spec, root["root_id"]
+
+
+def derived_stage(plan: dict, stage: str) -> dict:
+    """The definition a run of a separately frozen stage (B, C, R, K) must have."""
+    return plan["stages"][stage] if stage in FORMAL_STAGES else stage_b_definition(plan)
 
 
 def stage_view(plan: dict, definition: dict) -> dict:
@@ -289,6 +459,21 @@ def root_units(plan: dict, root: dict, index: StageIndex | None = None) -> list[
     by_rollout = {p["rollout"]: p for p in root["perturbations"]}
     actions = {a["slot"]: a for a in root["actions"]}
     units = []
+    key_spec, key_root = seed_source(spec, root)
+    formal = "block" in planned  # a formal stage names its slots, audits and block
+
+    def identity(kind, slot, rollout):
+        if not formal:
+            return {}
+        from robot_uncertainty.formal.schedule import execution_id
+
+        return {
+            "execution_id": execution_id(
+                plan, root, actions[slot], rollout, repeat=kind == "repeat"
+            ),
+            "parent_root_id": root["parent_root_id"],
+            "block": planned["block"],
+        }
 
     def unit(kind, slot, rollout, uid, retain):
         p = None if rollout is None else by_rollout[rollout]
@@ -303,7 +488,9 @@ def root_units(plan: dict, root: dict, index: StageIndex | None = None) -> list[
                 "slot": slot,
                 "is_baseline": actions[slot]["is_baseline"],
                 "rollout": rollout,
-                "seed_key": None if p is None else list(planning.seed_key(spec, rid, rollout)),
+                "seed_key": None
+                if p is None
+                else list(planning.seed_key(key_spec, key_root, rollout)),
                 "perturbation": None
                 if p is None
                 else {k: p[k] for k in ("perturbation_id", "dx", "dy", "dyaw")},
@@ -311,16 +498,18 @@ def root_units(plan: dict, root: dict, index: StageIndex | None = None) -> list[
                 "action_id": actions[slot]["action_id"],
                 "snapshot_id": root["snapshot"]["snapshot_id"],
                 "retain": retain,
+                **identity(kind, slot, rollout),
             }
         )
 
     if planned["references"]:
         for s in (0, 1):
             unit("reference", s, None, f"{rid}/ref/a{s}", [])
+    audited = planned["audit_rollouts"] if formal else [planned["audit_rollout"]]
     for r in range(*planned["rollouts"]):
-        for s in (0, 1):
+        for s in planned["slots"] if formal else (0, 1):
             retain = []
-            if r == planned["audit_rollout"]:
+            if r in audited:
                 retain.append("audit")
             if repeat and r == repeat["rollout"]:
                 retain.append("repeat_original")
@@ -419,7 +608,7 @@ def summary_problems(unit: dict, s: dict, run: dict) -> list[str]:
     """The summary is the planned unit's and follows the status/label rules."""
     p = [
         f"{k}: {s.get(k)!r} is not the planned {unit[k]!r}"
-        for k in UNIT_FIELDS
+        for k in unit_fields(unit)
         if s.get(k) != unit[k]
     ]
     status = s.get("status")
@@ -813,6 +1002,8 @@ def validate_run(
     ids = [e["unit_id"] for e in executions]
     if ids != [u["unit_id"] for u in expected] or len(set(ids)) != len(ids):
         raise EvidenceError("the executions are not exactly one result per planned unit")
+    if run.get("stage") in FORMAL_STAGES:
+        technical_accounting(run_dir, run, plan, executions, idx)
     return {
         "executions": executions,
         "timing": timing,

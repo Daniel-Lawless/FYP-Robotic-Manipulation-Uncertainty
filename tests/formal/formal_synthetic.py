@@ -19,9 +19,11 @@ import dev_synthetic as D  # noqa: E402
 import stochastic_synthetic as S  # noqa: E402
 
 from robot_uncertainty.dataset.observations import ObjectRow, PreActionObservation  # noqa: E402
-from robot_uncertainty.formal import config, population  # noqa: E402
+from robot_uncertainty.formal import config, population, schedule  # noqa: E402
 from robot_uncertainty.sim import decision  # noqa: E402
 from robot_uncertainty.stochastic import plan as planning  # noqa: E402
+from robot_uncertainty.stochastic import run as running  # noqa: E402
+from robot_uncertainty.stochastic import validate  # noqa: E402
 
 HALF = [0.10398971991233079, 0.031635917302881476]
 PROTOCOL = Path(__file__).resolve().parents[2] / "notes" / "M3_4b_FINAL_PROTOCOL.md"
@@ -142,6 +144,40 @@ def write_plan(out, spec=TEST, inventory=None, admitter=None):
     return out
 
 
+def script(outcomes=None, **kw):
+    return S.Script(outcomes=outcomes, ident=D.IDENT, **kw)
+
+
+def install_run(monkeypatch, sc):
+    """Scripted attempts under the runner's own create, execute, recover and aggregate."""
+    monkeypatch.setattr(running.replay, "execution_identity", lambda c: D.REAL)
+    monkeypatch.setattr(validate, "decode", D.decode)
+    monkeypatch.setattr(validate, "compare", S.compare)
+    monkeypatch.setitem(running._W, "plan", None)
+
+    def prepare(task):
+        view = running._plan(task)
+        idx = running._W["plan"][2]
+        root = idx.by_id[task["root_id"]]
+        return {
+            "units": validate.root_units(view, root, idx),
+            "root": root,
+            "spec": idx.spec,
+            "env_build_seconds": 0.0,
+        }
+
+    monkeypatch.setattr(running, "_prepare", prepare)
+    monkeypatch.setattr(running, "_attempt", sc.attempt)
+    monkeypatch.setattr(running, "free_bytes", lambda path: sc.free)
+
+
+def stage_run(plan_dir, run_dir, stage, prerequisite=None, workers=1):
+    _, verified = running.create_run_verified(
+        plan_dir, run_dir, "diagnostic", workers, stage, prerequisite=prerequisite
+    )
+    return S.execute(run_dir, workers, verified=verified)
+
+
 def resealed_plan(source, target, name, change):
     """A copy of a frozen plan directory with one JSON document (plan.json, variants.json or
     predecessors.json) changed, its digest in plan.json, the plan's seal and SHA256SUMS
@@ -247,3 +283,88 @@ class SyntheticModel:
         noise = np.sin(phase[:, None, None] + 2.399 * k) + 0.4 * np.cos(1.7 * k)
         z = base[:, None, None] + spread[:, None, None] * noise
         return z, {"count_outside_training_range": f.count > 4, "any": f.count > 4}
+
+
+def uniform(*key):
+    return int(S.h(*key)[:13], 16) / 16**13
+
+
+def outcomes_for(loaded, predictions_by_population, effect=1.5, technical=()):
+    """unit_id -> status. Success probability follows the ensemble mean, lowered where members
+    disagree; the uniform is shared by every scene and action of a family and rollout."""
+    out = {}
+    tables = {}
+    for p in predictions_by_population:
+        u = np.sqrt(p.arrays["u_epi"].mean(axis=1))
+        z = p.arrays["logits"].mean(axis=(1, 2)) * 0.8 - effect * 4 * (u - 0.15)
+        tables |= {k: float(1 / (1 + np.exp(-z[i]))) for k, i in p.index.items()}
+    for unit in schedule.scientific_units(loaded.plan):
+        u = uniform("outcome", unit["parent_root_id"], unit["rollout"], unit["slot"])
+        success = u < tables[unit["scene_id"], unit["slot"]]
+        status = "success" if success else ("abort" if u > 0.97 else "failure")
+        uid = f"{unit['scene_id']}/r{unit['rollout']:02d}/a{unit['slot']}"
+        out[uid] = status
+        out[uid.replace("/r", "/rep")] = status
+    out.update(dict.fromkeys(technical, "technical"))
+    return out
+
+
+WORLD = dataclasses.replace(
+    TEST,
+    evaluation=config.Namespace("syn_world", "synw", "tests/formal/world"),
+    calibration=config.Namespace("syn_worldcal", "synv", "tests/formal/world-calibration"),
+    representative=(
+        (0, 6), (1, 6), (2, 6), (3, 6), (4, 14), (5, 4), (6, 112), (7, 12), (8, 6),
+    ),
+    calibration_roots=((6, 6), (7, 3), (8, 2)),
+)  # fmt: skip
+config.SPECS[WORLD.study] = WORLD
+
+
+def synthetic_package(loaded, predictions, out, seed=11):
+    """A calibration package bound to the plan, fitted on separate synthetic populations large
+    enough for the production feasibility thresholds."""
+    from robot_uncertainty.formal import calibration
+
+    populations = {
+        "ood": population_data("ood", 160, seed, informative=2.0),
+        "id": population_data("id", 100, seed, informative=2.0),
+    }
+    bindings = calibration.package_bindings(
+        loaded, predictions, predictions, {"mode": "diagnostic"}, {"population": "synthetic"}
+    )
+    calibration.write_package(out, calibration.build_package(populations, bindings))
+    return calibration.load_package(out)
+
+
+def build_world(root, monkeypatch, spec=WORLD, workers=3):
+    """The complete pipeline up to the report inputs, on disk under root: plan, predictions,
+    Stage C, calibration package, Stage R and Stage K (with one approved technical failure in
+    each of R and K). Returns the paths and the script."""
+    from robot_uncertainty.formal import instruments
+
+    install_plan(monkeypatch, spec)
+    plan_dir = write_plan(root / "plan", spec)
+    loaded = population.load(plan_dir)
+    model = SyntheticModel()
+    evaluation = instruments.predict_plan(loaded, "evaluation", model, root / "evaluation")
+    calibration = instruments.predict_plan(loaded, "calibration", model, root / "calibration")
+    controlled = [c for c in loaded.plan["controlled"] if c["parent_count"] == 6]
+    lost = {
+        "R": f"{loaded.plan['stages']['R']['roots'][100]['root_id']}/r00/a1",
+        "K": f"{controlled[3]['scene_id']}/r01/a{controlled[3]['slot']}",
+    }
+    sc = script(outcomes_for(loaded, (evaluation, calibration), technical=lost.values()))
+    install_run(monkeypatch, sc)
+    stage_run(plan_dir, root / "C", "C", workers=workers)
+    package = synthetic_package(loaded, calibration, root / "package")
+    for stage, prerequisite in (("R", root / "package"), ("K", root / "R")):
+        out = stage_run(plan_dir, root / stage, stage, prerequisite, workers=workers)
+        assert not out["complete"]  # halted on the first technical failure
+        running.approve_technical(root / stage, [lost[stage]], "synthetic owner decision")
+        assert S.execute(root / stage, workers)["complete"]
+    return NS(
+        root=root, spec=spec, loaded=loaded, script=sc, lost=lost, package=package,
+        evaluation=evaluation, calibration=calibration,
+        paths=(plan_dir, root / "R", root / "K", root / "evaluation", root / "package"),
+    )  # fmt: skip
